@@ -474,3 +474,22 @@ def moments(clips: list[Clip], L: float = 2.5) -> list[dict]:
     out.sort(key=lambda x: (x[0].clip.created + timedelta(seconds=x[1]), x[0].clip.path.name))
     return [{"source": p.clip.path.name, "start": round(float(s), 2), "dur": round(float(min(L, p.clip.duration or L)), 2), "kind": p.clip.kind,
              "score": round(float(p.score), 3), "why": p.reasons, "length": round(p.clip.duration, 2)} for p, s in out]
+
+
+def snap(p: Project) -> None:
+    """Move cut points to the nearest beat after an edit. The reel keeps its total length."""
+    if p.music["mode"] == "none" or len(p.cuts) < 2:
+        return
+    from .engine import music_for
+    beats = np.array(music_for(p, synth=False).beats)
+    total, t = p.total, 0.0
+    ends = np.cumsum([c.dur for c in p.cuts])[:-1]
+    left = len(ends)
+    for c, e in zip(p.cuts, ends):
+        left -= 1
+        ok = beats[(beats >= t + CONTRACTS["min_cut"] * .6) & (beats <= total - .5 * (left + 1))]
+        b = float(ok[np.argmin(np.abs(ok - e))]) if len(ok) else float(e)
+        if abs(b - e) > .6:
+            b = float(e)
+        c.dur, t = b - t, b
+    p.cuts[-1].dur = total - t
