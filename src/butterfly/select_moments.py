@@ -63,8 +63,21 @@ def _window_emb(c: Clip, s: float, e: float) -> np.ndarray | None:
     return v / (np.linalg.norm(v) + 1e-9)
 
 
+def window_score(c: Clip, lo: int, hi: int) -> float:
+    """Mean score of the steps lo..hi as one cut, 0 if any part is unusable. A face that leaves (or only just
+    enters) makes an awkward cut, however good each frame is."""
+    qmin = float(np.percentile(c.q[lo:hi], 5))
+    if qmin < C.GATES["window_min_q"]:
+        return 0.0
+    s = float(c.score[lo:hi].mean()) * (0.7 + 0.3 * qmin)
+    face = c.feats.get("face_area")
+    if face is not None and face[lo:hi].max() > C.FACE_STEADY:
+        on = float((face[lo:hi] > C.FACE_LO).mean())
+        s *= 1 - C.FACE_LEAVES_PENALTY * min(4 * on * (1 - on) * 1.3, 1.0)
+    return s
+
+
 def candidates(c: Clip, L: float) -> list[Pick]:
-    G = C.GATES
     if c.duration <= L:
         starts = [0.0]
         L = c.duration
@@ -73,12 +86,9 @@ def candidates(c: Clip, L: float) -> list[Pick]:
     win = []
     for s in starts:
         lo, hi = int(s / C.DT), max(int((s + L) / C.DT), int(s / C.DT) + 1)
-        qwin = c.q[lo:hi]
-        qmin = float(np.percentile(qwin, 5))
-        if qmin < G["window_min_q"]:
-            continue  # part of this cut is unusable (drop, handling, black…)
-        sc = float(c.score[lo:hi].mean()) * (0.7 + 0.3 * qmin)
-        win.append((sc, s, lo, hi))
+        sc = window_score(c, lo, hi)
+        if sc > 0:                                           # else part of it is unusable (drop, handling, black…)
+            win.append((sc, s, lo, hi))
     win.sort(reverse=True)
 
     kept: list[Pick] = []
@@ -238,6 +248,13 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
             mid = p.start + p.dur / 2
             shot_of[id(p)] = (id(c), next((i for i, (a, b) in enumerate(bounds) if a <= mid < b), len(bounds) - 1))
 
+    embs = np.array([p.emb for p in pool if p.emb is not None])
+    alike = (lambda s: s)
+    if len(embs) > 4:                                        # CLIP finds one trip's shots all 0.7–0.9 alike: what counts is
+        sims = (embs @ embs.T)[np.triu_indices(len(embs), 1)]    # being more alike than this footage usually is
+        usual, twins = np.percentile(sims, [30, 98])
+        alike = lambda s: float(np.clip((s - usual) / max(twins - usual, .02), 0, 1))
+
     chosen: list[Pick] = []
     per_clip: dict[Path, int] = {}
     per_shot: dict[tuple, int] = {}
@@ -259,7 +276,7 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
             red = 0.0
             if p.emb is not None:
                 sims = [float(p.emb @ q.emb) for q in chosen if q.emb is not None]
-                red = max(sims) if sims else 0.0
+                red = alike(max(sims)) if sims else 0.0
             val = (1 - diversity) * (p.score / top) - diversity * red
             if val > best_val:
                 best, best_val = p, val

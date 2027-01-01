@@ -1,7 +1,7 @@
 """All tunable settings live here."""
 
 DT = 0.1                 # analysis timeline resolution (s)
-CACHE_VERSION = 13        # bump to invalidate cached analyses
+CACHE_VERSION = 14        # bump to invalidate cached analyses
 OUTPUT_DIR = ".butterfly"  # Butterfly's folder inside the footage folder: cache/ and report/
 PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HEIC needs the photos extra
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
@@ -56,8 +56,14 @@ NEGATIVE_PROMPTS = [
 ]
 
 # Which cuts need underwater colour correction
-UNDERWATER_PROMPTS = ["a photo taken underwater, below the surface"]
-ABOVE_WATER_PROMPTS = ["a photo taken above the water surface", "a photo of land, people or buildings", "a photo of the sky"]
+UNDERWATER_PROMPTS = ["an underwater photo", "underwater scene with murky green water", "a photo taken by a diver below the surface",
+                      "fish swimming underwater", "the sandy bottom of the sea seen underwater"]
+ABOVE_WATER_PROMPTS = ["a photo of the sky and trees", "a photo of a person on a boat", "people swimming with heads above water",
+                       "a photo on land", "a river with trees on its bank", "the surface of the sea under a blue sky", "a selfie outdoors"]
+
+# A camera left running close to someone's body: never in a reel, whatever else the shot has going for it
+BODY_PROMPTS = ["a close-up of a person's torso or legs", "a close-up of body skin"]
+CLEAR_PROMPT = "a clear photo of a scene with nothing blocking the view"
 
 AESTHETIC_POS = "a beautiful, well composed award-winning travel photograph"
 AESTHETIC_NEG = "a boring, badly framed photo of nothing in particular"
@@ -74,7 +80,11 @@ AUDIO_EVENTS = {         # feature ev_<group> = max probability over these Audio
     "speech": ["Speech"],
 }
 EVENT_LO, EVENT_HI = 0.1, 0.5
+BEAUTY_LO, BEAUTY_HI = 0.30, 0.65   # Apple's picture-quality score: where "aesthetic" interest starts and is full
 FACE_LO, FACE_HI = 0.002, 0.03  # largest face as a share of the frame: a selfie face is ~0.05   # event probability where interest starts / is full (absolute: events are rare)
+
+FACE_STEADY = 0.005      # a face this big is the subject: a cut where it leaves or has yet to arrive…
+FACE_LEAVES_PENALTY = 0.4    # …loses up to this share of its score
 
 # ---------------------------------------------------------------- interest weights
 INTEREST_WEIGHTS = {
@@ -128,6 +138,15 @@ GATES = {
     "clip_bad_start": 0.45,   # CLIP negative-prompt prob where penalty starts...
     "clip_bad_full": 0.85,    # ...and where it hits the floor below
     "clip_bad_floor": 0.2,
+    "ugly_lo": -0.2,          # Apple's picture-quality score (-1..1): at or below this a shot is unusable above water…
+    "ugly_hi": 0.25,          # …and from here up it isn't penalised (underwater everything scores low, so it isn't used there)
+    "ugly_floor": 0.15,
+    "smudge_penalty": 0.45,   # max reduction for haze and flare across the picture (wet or sunlit lens)
+    "body_lo": -0.030,        # CLIP: closer to BODY_PROMPTS than to CLEAR_PROMPT by this much starts to count…
+    "body_hi": -0.015,        # …and by this much the shot is never used
+    "tilt_lo": 14.0,          # degrees of tilt left alone by the gate (levelling fixes these)…
+    "tilt_hi": 40.0,          # …up to clearly lying on its side
+    "tilt_penalty": 0.7,
     "edge_s": 0.8,            # first/last seconds of each clip (button presses)
     "edge_penalty": 0.3,
     "window_min_q": 0.3,      # reject a candidate cut if any moment is below this

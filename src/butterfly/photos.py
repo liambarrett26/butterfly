@@ -17,7 +17,7 @@ import numpy as np
 
 from . import config as C
 from .analyse import Clip, cache_path, probe
-from .vision import classic_metrics
+from .vision import classic_metrics, water_colour
 
 # timestamps in file names: IMG_20261010_123526, PXL_20261010_123526123, 2026-10-10 12.35.26
 _STAMP = re.compile(r"(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[ _T-]?(\d{2})[.:_-]?(\d{2})[.:_-]?(\d{2})")
@@ -114,7 +114,8 @@ def analyse_photo(path: Path, scorer, cache_dir: Path, tag: str, refresh: bool =
     clip.feats = {k: v.astype(float) for k, v in m.items() if k != "change"}   # no "change" for a still
     if scorer is not None:
         s = scorer.score(frame)
-        clip.feats.update({k: s[k].astype(float) for k in ("semantic", "clip_bad", "aesthetic", "underwater")})
+        clip.feats.update({k: s[k].astype(float) for k in ("semantic", "clip_bad", "aesthetic", "underwater", "body")})
+        clip.feats["underwater"] = clip.feats["underwater"] * water_colour(frame)
         clip.emb_t, clip.emb = np.zeros(1), s["embedding"]
     if people is not None:
         clip.feats.update(people.detect(frame))

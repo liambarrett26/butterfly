@@ -27,7 +27,7 @@ from .engine import info_of, placement, roll_zoom, source_span, source_times
 from .looks import measure
 from .project import STYLES, Cut, Project
 from .score import why
-from .select_moments import candidates, moment, photo_candidate, select, shots
+from .select_moments import candidates, moment, photo_candidate, select, shots, window_score
 
 TDUR = {"cut": 0.0, "fade": .55, "dip": .9, "flash": .4, "whip": .4, "whip_up": .4, "zoom": .45, "slide": .45, "leak": .8}
 CONTRACTS = {"opening": .9, "min_cut": .75}
@@ -243,11 +243,8 @@ def _fit_window(clip: Clip, centre: float, span: float, taken: list[tuple[float,
         if s + span > clip.duration + 1e-6 or any(s < e and s + span > b for b, e in taken):
             continue
         lo, hi = int(round(s / C.DT)), max(int(round((s + span) / C.DT)), int(round(s / C.DT)) + 1)
-        q = float(np.percentile(clip.q[lo:hi], 5))
-        if q < C.GATES["window_min_q"]:
-            continue
-        v = float(clip.score[lo:hi].mean()) * (.6 + .4 * q)
-        if v > best:
+        v = window_score(clip, lo, hi)
+        if v > max(best, 0):
             best, best_s = v, float(s)
     return best_s
 

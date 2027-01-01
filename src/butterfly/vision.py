@@ -87,6 +87,16 @@ def classic_metrics(frames: np.ndarray, prev_gray: np.ndarray | None):
             "change": change}, gray[-1]
 
 
+def water_colour(frames: np.ndarray) -> np.ndarray:
+    """0..1 per frame: does the light look filtered by water? Red is the weakest colour almost everywhere, and
+    nothing bright is neutral (above water there is nearly always a cloud, glare or something white)."""
+    f = frames[:, ::2, ::2].reshape(len(frames), -1, 3).astype(np.float32) / 255
+    spread = f.max(2) - f.min(2)
+    no_red = ((f[..., 0] <= f[..., 1]) & (f[..., 0] <= f[..., 2] + .03) & (spread > .06)).mean(1)
+    neutral = ((spread < .10) & (f.max(2) > .5)).mean(1)
+    return np.clip((no_red - .5) / .2, 0, 1) * np.clip((.10 - neutral) / .05, 0, 1)
+
+
 # ------------------------------------------------------------------ optical flow
 
 def flow_pairs(frames: np.ndarray, prev: np.ndarray | None):
@@ -154,6 +164,7 @@ class ClipScorer:
             self.neg = enc(C.NEGATIVE_PROMPTS)
             self.aes = enc([C.AESTHETIC_POS, C.AESTHETIC_NEG])
             self.water = enc(C.UNDERWATER_PROMPTS + C.ABOVE_WATER_PROMPTS)
+            self.body, self.clear = enc(C.BODY_PROMPTS), enc([C.CLEAR_PROMPT])
         self.scale = float(self.model.logit_scale.exp().item()) if hasattr(self.model, "logit_scale") else 100.0
         print(f"  CLIP {model_name} ({pretrained or 'random'}) on {self.device}", file=sys.stderr)
 
@@ -181,7 +192,8 @@ class ClipScorer:
             bad = probs[:, sp.shape[1]:].sum(dim=1)
             aesthetic = sa[:, 0] - sa[:, 1]
             under = torch.softmax(self.scale * e @ self.water.T, dim=1)[:, :len(C.UNDERWATER_PROMPTS)].sum(dim=1)
-        return {"semantic": semantic.cpu().numpy(), "clip_bad": bad.cpu().numpy(),
+            body = (e @ self.body.T).max(dim=1).values - (e @ self.clear.T)[:, 0]
+        return {"semantic": semantic.cpu().numpy(), "body": body.cpu().numpy(), "clip_bad": bad.cpu().numpy(),
                 "aesthetic": aesthetic.cpu().numpy(), "underwater": under.cpu().numpy(),
                 "embedding": e.half().cpu().numpy()}
 
@@ -211,6 +223,7 @@ def analyse_vision(path: Path, scorer: ClipScorer | None, people=None, flipped: 
         m["t"] = times[keep]
         if scorer is not None:
             m.update(scorer.score(frames[keep]))
+        m["underwater"] = water_colour(frames[keep]) * np.clip((m.get("underwater", 1.0) - .4) / .4, 0, 1)
         if people is not None:
             m.update(people.detect(frames[keep]))
         parts.append(m)
