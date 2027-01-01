@@ -33,6 +33,7 @@ from .select_moments import candidates, moment, photo_candidate, select, shots, 
 
 TDUR = {"cut": 0.0, "fade": .55, "dip": .9, "flash": .4, "whip": .4, "whip_up": .4, "zoom": .45, "slide": .45, "leak": .8}
 LINGER_S = 3.9
+MAC = ["-hwaccel", "videotoolbox"] if platform.system() == "Darwin" else []
 CONTRACTS = {"opening": .9, "min_cut": .75}
 
 
@@ -93,16 +94,15 @@ def sample(path: Path, times: list[float], width: int = 192) -> np.ndarray:
     import tempfile
     i = info_of(path)
     w, h = width, max(2, round(width * i["h"] / i["w"] / 2) * 2)
-    out = []
     with tempfile.TemporaryDirectory() as td:
         tr = i["colour"]["transfer"]
         luts = {tr: write_lut(Path(td) / "hdr.cube", tr)} if tr in HDR_TRANSFERS else {}
         vf = f"{to_reel(i['colour'], w, h, luts)},scale={w}:{h}:in_color_matrix=bt709:in_range=tv,format=rgb24"
-        for t in times:
-            r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(min(t, i['dur'] - .1), 0):.3f}", "-i", str(light(path)), "-frames:v", "1",
-                                "-vf", vf, "-f", "rawvideo", "-"], capture_output=True)
-            if len(r.stdout) == w * h * 3:
-                out.append(np.frombuffer(r.stdout, np.uint8).reshape(h, w, 3))
+        def grab(t, chip):                                         # half on the video chip, half on the cores: both are kept busy
+            return subprocess.run(["ffmpeg", "-v", "error", *(MAC if chip else []), "-ss", f"{max(min(t, i['dur'] - .1), 0):.3f}", "-i", str(light(path)), "-frames:v", "1",
+                                   "-vf", vf, "-f", "rawvideo", "-"], capture_output=True).stdout
+        with ThreadPoolExecutor(8) as ex:
+            out = [np.frombuffer(r, np.uint8).reshape(h, w, 3) for r in ex.map(grab, times, [k % 2 for k in range(len(times))]) if len(r) == w * h * 3]
     return np.stack(out) if out else np.zeros((0, h, w, 3), np.uint8)
 
 
@@ -401,12 +401,11 @@ def _quality(p, key: str) -> float:
     return float(c.raw[key][lo:max(int((p.start + p.src_dur) / C.DT), lo + 1)].mean())
 
 
-def _calm(c: Clip, start: float, span: float) -> float:
+def _calm(c: Clip, start: float, span: float, chip: bool = True) -> float:
     """1 = the picture holds still; near 0 = it jumps (a wave over the lens, a sudden turn). Looks at the frames themselves,
     because the analysis samples too sparsely to see a splash of a third of a second."""
     w, h = 96, 54
-    mac = ["-hwaccel", "videotoolbox"] if platform.system() == "Darwin" else []
-    r = subprocess.run(["ffmpeg", "-v", "error", *mac, "-ss", f"{start:.3f}", "-t", f"{span:.3f}", "-i", str(light(c.path)),
+    r = subprocess.run(["ffmpeg", "-v", "error", *(MAC if chip else []), "-ss", f"{start:.3f}", "-t", f"{span:.3f}", "-i", str(light(c.path)),
                         "-vf", f"fps=8,scale={w}:{h},format=rgb24", "-f", "rawvideo", "-"], capture_output=True).stdout
     x = np.frombuffer(r[: len(r) // (w * h * 3) * (w * h * 3)], np.uint8).reshape(-1, h, w, 3).astype(np.float32)
     if len(x) < 4:
@@ -444,10 +443,12 @@ def order(picks: list, linger: float = 0.0, clips: list[Clip] = ()) -> list:
     worth = lambda e: 2 * e[0] + look(e[1]) - .5 * _quality(e[1], "action") + .25 * _quality(e[1], "faces") + .5 * late(e[1]) - .6 * wet(e[1])
     ends = sorted(ends, key=worth, reverse=True)
     if linger and ends[0][0]:
-        ends = ends[:8]
-        with ThreadPoolExecutor(4) as ex:
-            calm = list(ex.map(lambda e: _calm(e[1].clip, e[1].start, linger), ends))
-        ends = sorted([(s * k, x) for (s, x), k in zip(ends, calm)], key=worth, reverse=True)
+        seen, left = [], ends[:8]                                  # best first; a look at the frames can only lower a shot's worth,
+        with ThreadPoolExecutor(3) as ex:                          # so stop once nothing left can beat the best one seen
+            while left and (not seen or worth(left[0]) > max(map(worth, seen))):
+                now, left = left[:3], left[3:]
+                seen += [(s * k, x) for (s, x), k in zip(now, ex.map(lambda e: _calm(e[1].clip, e[1].start, linger, e is now[0]), now))]
+        ends = sorted(seen, key=worth, reverse=True)
     close = ends[0][1]
     if not any(close is p for p in rest):
         rest = [p for p in rest if clear(close, [p])] if sum(not clear(close, [p]) for p in rest) else \
@@ -611,18 +612,12 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
     progress(.3, "Grading and framing")
     done = [0]
     def one(cut):
-        out = finish(cut, by_name.get(cut.source), p, None)
+        out = finish(cut, by_name.get(cut.source), p, people)      # Vision makes a new request each time, so threads can share it
         done[0] += 1
         progress(.3 + .7 * done[0] / len(cuts), "Grading and framing")
         return out
-    if people is not None:                                         # Vision objects stay on one thread
-        for cut in cuts:
-            finish(cut, by_name.get(cut.source), p, people)
-            done[0] += 1
-            progress(.3 + .7 * done[0] / len(cuts), "Grading and framing")
-    else:
-        with ThreadPoolExecutor(4) as ex:
-            list(ex.map(one, cuts))
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(one, cuts))
     return p
 
 
