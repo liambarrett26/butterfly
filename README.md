@@ -470,6 +470,11 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
     first cut no longer changes how later ones look. Photos with a Display P3
     profile (iPhones) are converted to sRGB. The analysis and the report's
     thumbnails still see HDR clips unconverted.
+  - Tuning: underwater footage with something to see is no longer gated as
+    murk. The negative prompt "a murky underwater view with nothing in it" also
+    matched a manatee in green water and a clear seabed, so it's now "empty
+    murky water", and "a large animal swimming underwater" joins the positive
+    prompts. `CACHE_VERSION` is 11, so the first run re-analyses everything.
 - **0.9.0** (2026-10-14): Personalisation.
   - Trip presets: `--preset beach|snow|city|bike` adds prompts for that kind of
     trip and tunes weights and gates (`config.PRESETS`). On the mangrove trip,

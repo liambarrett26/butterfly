@@ -1,7 +1,7 @@
 """All tunable settings live here."""
 
 DT = 0.1                 # analysis timeline resolution (s)
-CACHE_VERSION = 10        # bump to invalidate cached analyses
+CACHE_VERSION = 11        # bump to invalidate cached analyses
 OUTPUT_DIR = ".butterfly"  # Butterfly's folder inside the footage folder: cache/ and report/
 PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HEIC needs the photos extra
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
@@ -21,6 +21,7 @@ POSITIVE_PROMPTS = [
     "a person jumping into the water",
     "snorkeling underwater with colorful fish",
     "a turtle swimming underwater",
+    "a large animal swimming underwater",   # manatee, ray, shark… also when the water is murky
     "surfing a wave",
     "a stunning view of turquoise sea",
     "a beautiful beach with palm trees",
@@ -51,7 +52,7 @@ NEGATIVE_PROMPTS = [
     "a finger or hand covering the camera lens",
     "water droplets on the camera lens",
     "a plain overexposed white image",
-    "a murky underwater view with nothing in it",
+    "empty murky water",   # not "…underwater view…": that also matched animals and a clear seabed
 ]
 
 AESTHETIC_POS = "a beautiful, well composed award-winning travel photograph"
