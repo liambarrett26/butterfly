@@ -302,6 +302,7 @@ butterfly/
 │   ├── gpmf.py              GPMF telemetry and GPS9 decoding
 │   ├── signals.py           telemetry + audio features on the 0.1 s grid
 │   ├── vision.py            frame sampling, classic CV, CLIP scoring
+│   ├── weights.py           model weights: local first, downloaded once
 │   ├── analyse.py           per-clip orchestration and cache
 │   ├── score.py             normalisation, quality gates, interest
 │   ├── select_moments.py    candidate windows, MMR selection, beat plan
@@ -534,6 +535,10 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
   - A new compositor: whips, zooms, flashes, light leaks and fades, speed
     ramps, captions, titles, subject-following crops, and levelled horizons.
   - Automatic colour correction, with reds restored underwater, and six looks.
+  - Better picks: ordinary scenes are no longer mistaken for unusable ones, close-ups
+    of bodies and covered lenses are, near-identical shots are spread out, and a
+    weak filler is the last resort. Upside-down clips are turned first.
+  - Model weights load from this computer once downloaded, without asking the network.
   - Fixed: reel colours. Every cut is now converted to the same format (BT.709,
     limited range) before joining. HDR (HLG, PQ) video is tone-mapped instead of
     looking grey, photos no longer look washed out next to GoPro clips, and the
@@ -544,7 +549,7 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
     murk. The negative prompt "a murky underwater view with nothing in it" also
     matched a manatee in green water and a clear seabed, so it's now "empty
     murky water", and "a large animal swimming underwater" joins the positive
-    prompts. `CACHE_VERSION` is 11, so the first run re-analyses everything.
+    prompts. `CACHE_VERSION` is 17, so the first run re-analyses everything.
 - **0.9.0** (2026-10-14): Personalisation.
   - Trip presets: `--preset beach|snow|city|bike` adds prompts for that kind of
     trip and tunes weights and gates (`config.PRESETS`). On the mangrove trip,

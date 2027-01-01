@@ -154,7 +154,8 @@ class Studio:
     def _do_make(self, opts: dict) -> None:
         if not self.clips:
             return
-        o = {**self.make_opts, **opts}
+        now = {"style": self.project.style, "aspect": self.project.aspect, "length": self.project.length} if self.project else {}
+        o = {**now, **self.make_opts, **opts}
         keep = o.pop("keep", False) and self.project or None
         music = dict(o.pop("music", {}) or {})
         allowed = {k: o[k] for k in ("length", "style", "aspect", "photos", "title", "seed") if o.get(k) is not None}
@@ -196,6 +197,7 @@ class Studio:
                 elif o is None or abs(o.start - c.start) > .3 or o.fit != c.fit or p.aspect != self.project.aspect or abs(o.dur - c.dur) > .3:
                     self.stale.setdefault(c.id, False)
             self.project, self.rev = p, self.rev + 1
+            self.make_opts = {}                          # the edit itself now says which format and style
             p.save(self.folder / C.OUTPUT_DIR / "project.json")
             self.put("draft")
             return self.rev

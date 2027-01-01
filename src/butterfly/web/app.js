@@ -272,7 +272,7 @@ const PANES = {
 };
 let sortBest = false;
 function film(c, i, length) {
-  const n = 9, span = Math.min(spanOf(c), length), box = el("div", {className: "film"}, ...Array.from({length: n}, (_, k) => el("img", {src: thumb(c, (k + .5) / n * length, 160), alt: "", loading: "lazy"})));
+  const n = 9, span = Math.min(spanOf(c), length), box = el("div", {className: "film"}, ...Array.from({length: n}, (_, k) => el("i", {style: {backgroundImage: `url("${thumb(c, (k + .5) / n * length, 160)}")`}})));
   const win = el("div", {className: "win", style: {left: 100 * c.start / length + "%", width: 100 * span / length + "%"}});
   box.append(win);
   box.addEventListener("pointerdown", e => {

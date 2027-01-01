@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from . import config as C
+from .weights import local_first
 
 SR = 16000  # AST's sample rate
 
@@ -25,8 +26,8 @@ class AudioTagger:
 
         self.torch = torch
         self.device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
-        self.fe = ASTFeatureExtractor.from_pretrained(model_name)
-        self.model = ASTForAudioClassification.from_pretrained(model_name).to(self.device).eval()
+        self.fe = local_first(lambda: ASTFeatureExtractor.from_pretrained(model_name))
+        self.model = local_first(lambda: ASTForAudioClassification.from_pretrained(model_name)).to(self.device).eval()
         ids = {v: int(k) for k, v in self.model.config.id2label.items()}
         self.groups = {g: [ids[c] for c in classes if c in ids] for g, classes in C.AUDIO_EVENTS.items()}
         print(f"  audio events: {model_name.split('/')[-1]} on {self.device}", file=sys.stderr)

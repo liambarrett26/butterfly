@@ -35,8 +35,9 @@ def run(*a) -> bytes:
 
 
 def read(path: Path, w: int = 64, h: int = 36) -> np.ndarray:
-    raw = run("ffmpeg", "-v", "error", "-i", str(path), "-vf", f"scale={w}:{h}:flags=area", "-pix_fmt", "gray", "-f", "rawvideo", "-")
-    return np.frombuffer(raw, np.uint8).reshape(-1, h, w).astype(float)
+    raw = run("ffmpeg", "-v", "error", "-i", str(path), "-vf", f"scale={w}:{h}:flags=area,format=yuv420p", "-f", "rawvideo", "-")
+    y = np.frombuffer(raw, np.uint8).reshape(-1, h * 3 // 2, w)[:, :h].astype(float)       # luma as stored: no conversion to trust
+    return np.clip((y - 16) * 255 / 219, 0, 255)
 
 
 def soundtrack_checks() -> dict:

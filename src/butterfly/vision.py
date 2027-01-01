@@ -146,7 +146,8 @@ class ClipScorer:
             self.device = "cuda"
         else:
             self.device = "cpu"
-        self.model = open_clip.create_model(model_name, pretrained=pretrained).to(self.device).eval()
+        from .weights import local_first
+        self.model = local_first(lambda: open_clip.create_model(model_name, pretrained=pretrained)).to(self.device).eval()
         cfg = getattr(self.model.visual, "preprocess_cfg", {}) or {}
         size = cfg.get("size", 224)
         self.size = size[0] if isinstance(size, (tuple, list)) else size
