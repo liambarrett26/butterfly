@@ -198,7 +198,11 @@ def colour_checks() -> dict:
     from butterfly.colour import _2020_TO_709, hdr_to_sdr
 
     bars = np.array([[.1, .1, .1], [.5, .5, .5], [.78, .78, .78], [.7, .25, .2], [.25, .6, .3], [.25, .3, .7]])
-    light = (bars ** 2.4) @ np.linalg.inv(_2020_TO_709).T * C.HDR_WHITE_NITS     # BT.2020, nits
+    sdr = bars ** 2.4                                                            # the light hdr_to_sdr turns into these bars
+    y = (sdr @ np.array([0.2126, 0.7152, 0.0722]))[:, None]
+    at, to = np.array(C.HDR_CURVE).T
+    nits = np.where(y < to[0], y / to[0] * at[0], np.exp(np.interp(np.log(y), np.log(to), np.log(at))))
+    light = (y + (sdr - y) / 1.1) * nits / y @ np.linalg.inv(_2020_TO_709).T     # BT.2020, nits
     p = (light / 10000) ** (2610 / 16384)
     pq = ((3424 / 4096 + 2413 / 128 * p) / (1 + 2392 / 128 * p)) ** (2523 / 32)
     lum = (light / 1000) @ np.array([0.2627, 0.6780, 0.0593])
