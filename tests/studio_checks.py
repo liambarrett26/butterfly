@@ -7,6 +7,7 @@ import http.client
 import json
 import re
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -239,9 +240,23 @@ def director_checks(clips, folder: Path) -> dict:
 
 def journey_checks(tmp: Path) -> dict:
     """Gauges and GPS, with made-up tracks."""
-    raw = [(i * 100, (45.1 + i * 1e-5, 6.07, 2100 / 1e4, 15 / 1e4, 15 / 1e4, 3, 150)) for i in range(100)]       # as telemetrik hands GPS5 over
-    s = type("S", (), {"pts_data": None, "data": raw})()
-    t, v = gpmf._gps({"GPS5": s})
+    def box(key, kind, size, repeat, data):
+        return struct.pack(">4sBBH", key, ord(kind) if kind else 0, size, repeat) + data + b"\0" * (-len(data) % 4)
+    def wrap(key, *inside):
+        data = b"".join(inside)
+        return box(key, "", 1, len(data), data)
+    lat = [int((45.1 + i * 1e-5) * 1e7) for i in range(100)]
+    gps5 = wrap(b"STRM", box(b"GPSF", "L", 4, 1, struct.pack(">L", 3)), box(b"GPSP", "S", 2, 1, struct.pack(">H", 150)),
+                box(b"SCAL", "l", 4, 5, struct.pack(">5l", 10**7, 10**7, 1000, 1000, 100)),
+                box(b"GPS5", "l", 20, 100, b"".join(struct.pack(">5l", y, 60700000, 2100000, 15000, 1500) for y in lat)))
+    gps9 = wrap(b"STRM", box(b"TYPE", "c", 1, 9, b"lllllllSS"), box(b"SCAL", "l", 4, 9, struct.pack(">9l", 10**7, 10**7, 1000, 1000, 100, 1, 1000, 100, 1)),
+                box(b"GPS9", "?", 32, 1, struct.pack(">7l2H", 451000000, 60700000, 2100000, 15000, 1500, 9000, 1000, 150, 3)))
+    accl = wrap(b"STRM", box(b"SCAL", "s", 2, 1, struct.pack(">h", 418)), box(b"ACCL", "s", 6, 2, struct.pack(">6h", 4100, 0, 0, 0, 4100, 0)))
+    a = gpmf.parse(wrap(b"DEVC", box(b"DVNM", "c", 1, 5, b"Hero6"), accl, gps5))              # a HERO5 to HERO7 has no clock box
+    b = gpmf.parse(wrap(b"DEVC", gps9))
+    broken = gpmf.parse(wrap(b"DEVC", accl)[:-9]) == {} and gpmf.parse(b"") == {}
+    n9 = gpmf._gps({"GPS9": (np.arange(2.0), np.repeat(b["GPS9"], 2, 0))})[1][0]
+    t, v = gpmf._gps({"GPS5": (np.arange(100) * .1, a["GPS5"])})
     tr = journey.clean((t, v), 10.0)
     spiky = v.copy()
     spiky[40, 0] += .1
@@ -263,6 +278,7 @@ def journey_checks(tmp: Path) -> dict:
         journey.track = real
     diff = {k: np.abs(x - shown["off"]).max((1, 2)) for k, x in shown.items()}
     return {
+        "telemetry: read from every GoPro since the HERO5, damaged tracks ignored": broken and abs(np.linalg.norm(a["ACCL"][0]) - 9.81) < .01 and np.allclose(n9, [45.1, 6.07, 2100, 15]),
         "gps: height and speed of older GoPros read right, spikes dropped": abs(v[5, 2] - 2100) < 1 and abs(v[5, 3] - 15) < .01 and abs(calm["speed"] - 15).max() < 1 and np.ptp(calm["y"]) < 200,
         "gps: distance and top speed add up": abs(sums["km"] - .3) < .02 and abs(sums["top"] - 15) < .1 and sums["clips"] == 2,
         "gauges: drawn only on cuts that moved, and the picture is untouched without GPS": diff["on"][15] > 40 and diff["on"][45] < 8 and diff["slow"].max() < 8 and diff["none"].max() < 8,
