@@ -178,6 +178,8 @@ const PANES = {
     h3("Words"),
     text("Title", P.title, v => change(p => p.title = v, {group: "title"}), "No title"),
     text("Subtitle", P.subtitle, v => change(p => p.subtitle = v, {group: "sub"}), "No subtitle"),
+    h3("Ending"),
+    el("label", {className: "check"}, el("input", {type: "checkbox", checked: P.logo, onchange: e => change(p => p.logo = e.target.checked)}), "End with the glass butterfly"),
   ]],
   music: ["Music", () => {
     const m = P.music, mine = m.mode === "file";

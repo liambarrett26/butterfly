@@ -115,6 +115,7 @@ def main() -> None:
                     help="how the reel feels: " + "; ".join(f"{k} = {v['about'].lower()}" for k, v in STYLES.items()))
     ap.add_argument("--look", choices=LOOKS, help="colour look (default: the style's)")
     ap.add_argument("--vibe", choices=sorted(VIBES), help="original soundtrack to compose (default: the style's)")
+    ap.add_argument("--no-logo", action="store_true", help="end without the glass butterfly")
     ap.add_argument("--no-music", action="store_true", help="only the clips' own sound")
     ap.add_argument("--aspect", choices=list(ASPECTS), default="16:9", help="9:16 for phones: the crop follows the subject")
     ap.add_argument("--title", help="opening title ('' for none; default: the folder's name or the month)")
@@ -243,6 +244,7 @@ def styled(args, folder: Path, clips: list, people, out: Path, work: Path) -> No
     p = director.make(clips, folder, length=args.length, style=style, aspect=args.aspect, music=music, photos=args.photos, title=args.title,
                       diversity=args.diversity, slowmo=not args.no_slowmo, people=people, seed=args.take)
     p.look = args.look or p.look
+    p.logo = not args.no_logo
     p.clip_audio = p.clip_audio if args.clip_audio is None else args.clip_audio
     saved = work / "project.json"
     if saved.exists():                                        # it may hold edits made in the app

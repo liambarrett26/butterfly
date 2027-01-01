@@ -80,6 +80,7 @@ class Project:
     music: dict = field(default_factory=lambda: {"mode": "original", "vibe": "sunny", "seed": 0, "path": "", "start": 0.0, "volume": 1.0})
     clip_audio: float = 0.35            # level of the clips' own sound under music
     ending: bool = True                 # fade out at the end
+    logo: bool = True                   # the glass butterfly over the closing shot
     punch: float = 0.0                  # zoom kick on strong beats (0 = none)
     version: int = 1
 

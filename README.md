@@ -225,6 +225,7 @@ faster than decoding 4K HEVC.
 | `--classic` | off | The plain v0.9 edit: hard cuts, no grading, no soundtrack. `--days` uses it too |
 | `--seg` | the style's | Target seconds per cut |
 | `--music` | — | Your own song instead of a composed one |
+| `--no-logo` | off | End without the glass butterfly |
 | `--no-music` | off | Only the clips' own sound |
 | `--music-start` | 0 | Start offset into the song (s) |
 | `--clip-audio` | 0.35 | Volume of the original audio under the music (0 = mute) |
@@ -310,6 +311,7 @@ butterfly/
 │   ├── director.py          turns scored footage into an edit: slots, order, framing, joins
 │   ├── project.py           the edit itself (project.json)
 │   ├── looks.py             automatic colour correction and looks
+│   ├── logo.py              the closing mark: LB becomes a glass butterfly
 │   ├── engine.py            the compositor: speed, transitions, titles, sound mix
 │   ├── proxies.py           small copies of 4K clips, for quick previews
 │   ├── app.py, web/         `butterfly-app`: the local editor
@@ -375,7 +377,7 @@ done. Fixes and tuning in between are patch releases.
 
 ### Verified
 
-Tested end-to-end on synthetic clips with injected telemetry (121 / 121 checks
+Tested end-to-end on synthetic clips with injected telemetry (123 / 123 checks
 passing, also in CI):
 
 | Situation | Expected | Result |
@@ -533,6 +535,8 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
     `--title`, `--take`. The old plain edit is `--classic`.
   - Original soundtracks, composed on your computer to the reel's exact length.
     Cuts land on the beat and follow the music's sections.
+  - Every reel ends on the LB butterfly, in clear glass that bends the closing
+    shot behind it. The last shot lingers to make room. `--no-logo` skips it.
   - Quick previews: only the cuts an edit touches are repainted, and 4K clips get
     small working copies in `.butterfly/proxies` (exports read the originals).
   - A new compositor: whips, zooms, flashes, light leaks and fades, speed

@@ -30,6 +30,7 @@ from .score import why
 from .select_moments import candidates, moment, photo_candidate, select, shots, window_score
 
 TDUR = {"cut": 0.0, "fade": .55, "dip": .9, "flash": .4, "whip": .4, "whip_up": .4, "zoom": .45, "slide": .45, "leak": .8}
+LINGER_S = 3.9
 CONTRACTS = {"opening": .9, "min_cut": .75}
 
 
@@ -75,6 +76,15 @@ def plan_slots(music: S.Music | None, length: float, pace: float) -> list[dict]:
 
 
 # ------------------------------------------------------------------ looking at frames
+
+def closing(slots: list[dict], length: float) -> list[dict]:
+    """Let the last shot linger, long enough for the logo to play over it."""
+    want = min(LINGER_S, .25 * length)
+    while len(slots) > 3 and slots[-1]["dur"] < want - .05:
+        last = slots.pop()
+        slots[-1] = {**slots[-1], "dur": slots[-1]["dur"] + last["dur"]}
+    return slots
+
 
 def sample(path: Path, times: list[float], width: int = 192) -> np.ndarray:
     """A few small frames as uint8 RGB [N, H, W, 3], in reel colours (HDR converted)."""
@@ -414,7 +424,7 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
     pace, tries = st["pace"], 0
     while True:                                                    # match the number of cuts to the good footage there is
         mus = grid(length)
-        slots = plan_slots(mus, length, pace)
+        slots = closing(plan_slots(mus, length, pace), length)
         picks = select(clips, [s["dur"] for s in slots], diversity, photos, False)
         if len(picks) >= len(slots) or tries >= 7:
             break

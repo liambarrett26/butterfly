@@ -23,6 +23,7 @@ import numpy as np
 
 from . import soundtrack as S
 from .colour import ENCODER_TAGS, EXACT, HDR_TRANSFERS, photo_to_srgb, probe_colour, to_reel, write_lut
+from . import logo
 from .looks import write_cube
 from .project import FPS, STYLES, Cut, Project
 from .vision import display_size
@@ -32,6 +33,7 @@ ZOOM_MOVE = 0.06            # slow push in / out over a cut
 PAN_MOVE = 0.05             # slow sideways drift, share of the frame
 RAMP_FAST, RAMP_S = 4.0, 0.45   # speed ramps: peak speed-up, and seconds to settle
 TITLE_S = 2.8
+LOGO_MIN_S = 1.8            # a closing shot shorter than this has no time for the logo
 SPARE = 14                  # extra frames kept with each cached cut, so small trims stay instant
 
 
@@ -739,7 +741,10 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             return x
 
         caps = [words(c.text, "", font, w, h, True) if c.text else None for c in p.cuts]
-        fade_n = int(min(1.0, total / FPS / 6) * FPS) if p.ending else 0
+
+        last = total - starts[-1] - (half[-1] if len(p.cuts) > 1 else 0)
+        logo_n = min(int(logo.SECONDS * FPS), last) if p.logo and last >= LOGO_MIN_S * FPS else 0
+        fade_n = int(min(.6 if logo_n else 1.0, total / FPS / 6) * FPS) if p.ending else 0
 
         def compose(n, i, img, other, prog):
             c = p.cuts[i]
@@ -754,6 +759,8 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
                     d = p.cuts[j].dur
                     x = draw(x, caps[j], (n - starts[j]) / FPS, min(d, 4.0))
             x = draw(x, title, n / FPS - .15, title_s)
+            if logo_n and n >= total - logo_n:
+                x = logo.draw(x, (n - total + logo_n) / logo_n)
             if fade_n and n >= total - fade_n:
                 import cv2
                 x = cv2.convertScaleAbs(x, alpha=float((total - 1 - n) / fade_n))
@@ -814,7 +821,8 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             files = [(folder / p.cuts[j].source).stat().st_mtime_ns for j in shown]
             over = (p.title, p.subtitle, font, title_s, lo) if title is not None and lo <= (title_s + .2) * FPS else None
             end = (total - lo, fade_n) if fade_n and hi > total - fade_n else None
-            return repr((str(folder), w, h, p.look, p.look_amount, p.auto_colour, font, half[i], [starts[j] - lo for j in shown], hi - lo, cuts, files, over, end,
+            mark = (total - lo, logo_n) if logo_n and hi > total - logo_n else None
+            return repr((str(folder), w, h, p.look, p.look_amount, p.auto_colour, font, half[i], [starts[j] - lo for j in shown], hi - lo, cuts, files, over, end, mark,
                          [round(float(k), 4) for k in kicks[lo:hi]]))
 
         try:

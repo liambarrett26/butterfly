@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from butterfly import director, engine, looks, proxies, soundtrack
+from butterfly import director, engine, logo, looks, proxies, soundtrack
 from butterfly.app import Studio, serve
 from butterfly.project import ASPECTS, RAMPS, STYLES, TRANSITIONS, Cut, Project
 
@@ -84,7 +84,7 @@ def engine_checks(tmp: Path) -> dict:
     cv2.imwrite(str(tall), np.full((400, 200, 3), 200, np.uint8))
 
     def render(cuts, res=90, **k) -> np.ndarray:
-        p = Project(str(tmp), cuts, look="natural", look_amount=0, auto_colour=False, ending=False, **{"music": dict(QUIET), **k})
+        p = Project(str(tmp), cuts, look="natural", look_amount=0, auto_colour=False, ending=False, **{"logo": False, "music": dict(QUIET), **k})
         p.music = {**Project("").music, **p.music}
         out = tmp / "out.mp4"
         engine.render_project(p, out, res)
@@ -123,6 +123,12 @@ def engine_checks(tmp: Path) -> dict:
         "engine: a tall photo gets a filled background": photo[15, 18, 32] > 185 and photo[15, 18, 2] > 30,
         "engine: the title appears": np.abs(words[45] - plain[45]).max() > 60,
     }
+    bare, marked = render([Cut("clock.mp4", 1, 1), Cut("clock.mp4", 5, 3)], 180), render([Cut("clock.mp4", 1, 1), Cut("clock.mp4", 5, 3)], 180, logo=True)
+    off = np.abs(marked - bare).max((1, 2))
+    ok["logo: glass over the closing shot only, same length"] = len(bare) == len(marked) and off[:29].max() < 6 and off[75] > 25
+    letters, wings = logo.strokes(.1)[0], logo.strokes(.47)[0]
+    spans = lambda lines: (min(p[:, 0].min() for p, _ in lines), max(p[:, 0].max() for p, _ in lines))
+    ok["logo: L and B end as one butterfly, the same on both sides"] = len(letters) == 4 and len(wings) == 6 and abs(sum(spans(wings))) < .03
     gray = np.random.default_rng(0).uniform(.3, .7, (4, 40, 40, 3)).astype(np.float32)
     blue = np.clip(gray * [.35, 1.0, 1.1], 0, 1)
     cast = looks.correct(blue, looks.measure((blue * 255).astype(np.uint8), 1.0)).mean((0, 1, 2))
@@ -137,7 +143,7 @@ def preview_checks(tmp: Path) -> dict:
     shutil.copy(tmp / "clock.mp4", folder / "clock.mp4")
     shutil.copy(tmp / "white.mp4", folder / "white.mp4")
     p = Project(str(folder), [Cut("clock.mp4", 1, 1), Cut("white.mp4", 1, 1, transition="whip", tdur=.4), Cut("clock.mp4", 4, 1, transition="fade", tdur=.4),
-                              Cut("clock.mp4", 6, 1, speed=2)], title="Hi")
+                              Cut("clock.mp4", 6, 1, speed=2)], title="Hi", logo=False)
     p.music["mode"] = "none"
     cache, made, real = engine.FrameCache(), [], engine.Frames
 

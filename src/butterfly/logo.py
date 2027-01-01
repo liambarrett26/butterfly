@@ -1,0 +1,128 @@
+"""The closing mark: L and B become a butterfly, in clear glass over the last shot.
+
+The L flips over, its foot grows into a mirrored B, and the two Bs flap as wings. The glass has no
+colour of its own: it bends, brightens and catches the light of whatever picture is behind it.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+SECONDS = 4.2            # the whole animation; a shorter closing shot plays it faster
+SIZE = .40               # height of the letters, share of the picture's short side
+STROKE = .165            # thickness of the glass, share of the letters' height
+BEND = .55               # how far the glass shifts the picture behind it, share of its thickness
+
+
+def _ease(x: float) -> float:
+    x = min(max(x, 0.0), 1.0)
+    return x * x * (3 - 2 * x)
+
+
+def _arc(cx, cy, r, a, b, n=28):
+    t = np.radians(np.linspace(a, b, n))
+    return np.stack([cx + r * np.cos(t), cy + r * np.sin(t)], 1)
+
+
+# A unit letter is 1 high, y down, its spine at x = 0. BOWLS starts as the L's foot and ends as a B.
+BOWLS = np.concatenate([[[0, .5]], np.linspace([0, .5], [.31, .5], 14), _arc(.31, .25, .25, 90, -90), np.linspace([.31, 0], [0, 0], 10),
+                        np.linspace([0, 0], [.37, 0], 10), _arc(.37, -.25, .25, 90, -90), np.linspace([.37, -.5], [0, -.5], 14)])
+_ALONG = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(BOWLS, axis=0).T))])
+SPINE = np.array([[0, -.5], [0, .5]])
+_T = np.linspace(0, 1, 16)[:, None]
+ANTENNA = ((1 - _T) ** 2 * [.015, -.55] + 2 * _T * (1 - _T) * [.04, -.70] + _T ** 2 * [.19, -.735])      # a gentle curve outwards
+FOOT = .29 / _ALONG[-1]
+
+
+def _grown(share: float) -> np.ndarray:
+    """The first part of BOWLS, by length."""
+    at = share * _ALONG[-1]
+    k = int(np.searchsorted(_ALONG, at))
+    end = [np.interp(at, _ALONG, BOWLS[:, i]) for i in (0, 1)]
+    return np.concatenate([BOWLS[:k], [end]])
+
+
+def strokes(u: float) -> tuple[list[tuple[np.ndarray, float]], float]:
+    """Lines at u (0..1 of the animation) as ([(points, thickness)], opacity), in letter heights around the centre."""
+    t = u * SECONDS
+    shown = _ease(t / .45)
+    join, grow = _ease((t - .55) / .75), _ease((t - 1.05) / .95)
+    lift = math.tan(math.radians(10)) * _ease((grow - .6) * 2.5)
+    on = min(max((t - 2.05) / .25, 0), 1)
+    beat = (t - 2.05) * 2 * math.pi / .95
+    flap = 1 - on * .25 * (1 - math.cos(beat))
+    bob, tilt = on * .035 * (math.cos(beat - .8) - 1), on * math.radians(3) * math.sin(beat / 2)
+    lines = []
+
+    def wing(points, sx, x0):
+        p = np.stack([points[:, 0] * sx * flap + x0, points[:, 1] - lift * points[:, 0]], 1)
+        lines.append((p, 1.0))
+
+    left, lx = 1 - 2 * join, -.56 * (1 - join)
+    for part in (SPINE, _grown(FOOT + (1 - FOOT) * grow)):
+        wing(part, left, lx)
+    for part in (SPINE, BOWLS):
+        wing(part, 1.0, .04 * (1 - join))
+    feel = _ease((grow - .75) * 4)
+    if feel > .05:
+        for side in (-1, 1):
+            a = ANTENNA.copy()
+            a[:, 0] *= side
+            lines.append((a[0] + (a - a[0]) * feel, .36))
+    c, s = math.cos(tilt), math.sin(tilt)
+    return [(p @ np.array([[c, s], [-s, c]]) + [0, bob], k) for p, k in lines], shown
+
+
+def draw(img: np.ndarray, u: float) -> np.ndarray:
+    """The picture with the glass mark over it at u (0..1). Returns a new frame; img is BGR uint8."""
+    import cv2
+    h, w = img.shape[:2]
+    size = SIZE * min(w, h)
+    lines, shown = strokes(u)
+    if shown <= 0:
+        return img
+    thick = STROKE * size
+    pad = int(thick * 2.2)
+    x0, x1 = max(int(w / 2 - size * .78) - pad, 0), min(int(w / 2 + size * .78) + pad, w)
+    y0, y1 = max(int(h / 2 - size * .82) - pad, 0), min(int(h / 2 + size * .62) + pad, h)
+    out = cv2.convertScaleAbs(img, alpha=1 - .10 * shown)              # the shot steps back a little
+    under = out[y0:y1, x0:x1].astype(np.float32)
+    rh, rw = under.shape[:2]
+
+    k = 2 if size < 700 else 1                                         # draw the shape finer than the picture: smooth edges
+    mask = np.zeros((rh * k, rw * k), np.uint8)
+    for p, t in lines:
+        q = ((p * size + [w / 2 - x0, h / 2 - y0]) * k * 16).round().astype(np.int32)
+        cv2.polylines(mask, [q.reshape(-1, 1, 2)], False, 255, max(int(round(thick * t * k)), 1), cv2.LINE_AA, 4)
+    deep = cv2.distanceTransform((mask > 127).astype(np.uint8), cv2.DIST_L2, 5)
+    deep = cv2.resize(deep, (rw, rh), interpolation=cv2.INTER_AREA) / k
+    a = cv2.resize(mask, (rw, rh), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
+
+    # a rounded rim that flattens towards the middle, like a polished slab
+    r = thick / 2
+    d = np.clip(deep / (r * .92), 0, 1)
+    height = cv2.GaussianBlur(np.sqrt(1 - (1 - d) ** 2), (0, 0), max(thick * .045, .6))
+    gx, gy = cv2.Sobel(height, cv2.CV_32F, 1, 0, scale=r / 8), cv2.Sobel(height, cv2.CV_32F, 0, 1, scale=r / 8)
+    steep = np.sqrt(gx * gx + gy * gy)
+    soft = np.minimum(1, 1.6 / (steep + 1e-6))
+    gx, gy, steep = gx * soft, gy * soft, steep * soft
+
+    yy, xx = np.mgrid[0:rh, 0:rw].astype(np.float32)
+    clear = cv2.GaussianBlur(under, (0, 0), max(thick * .035, .5))
+    bend = BEND * thick
+    glass = np.stack([cv2.remap(clear[..., c], xx + gx * bend * s, yy + gy * bend * s, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+                      for c, s in ((0, 1.10), (1, 1.0), (2, .90))], 2)   # colours part slightly at the rim
+    glass = glass * 1.06 + 20
+    nx, ny = gx / 1.6, gy / 1.6                                        # light from the upper left, and its echo opposite
+    lit = np.clip(nx * .55 + ny * .83, 0, 1) ** 2.2 * 235 + np.clip(-nx * .55 - ny * .83, 0, 1) ** 3 * 120
+    shade = np.clip(-nx * .2 - ny * .5, 0, 1) * (1 - d) * 40
+    glass = np.clip(glass + (lit - shade)[..., None], 0, 255)
+
+    drop = cv2.GaussianBlur(a, (0, 0), thick * .42)
+    drop = cv2.warpAffine(drop, np.float32([[1, 0, 0], [0, 1, thick * .22]]), (rw, rh), borderMode=cv2.BORDER_REPLICATE)
+    base = under * (1 - .34 * shown * drop)[..., None]
+    a = (a * shown)[..., None]
+    out[y0:y1, x0:x1] = np.clip(base * (1 - a) + glass * a + .5, 0, 255).astype(np.uint8)
+    return out
