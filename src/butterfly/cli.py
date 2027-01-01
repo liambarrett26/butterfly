@@ -55,7 +55,7 @@ def load_scorer(no_vision: bool, no_clip: bool, model: str, pretrained: str):
 
 
 def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: bool, vision: bool,
-                   photos: list[Path] = (), tagger=None, people=None) -> list:
+                   photos: list[Path] = (), tagger=None, people=None, progress=None) -> list:
     """Analyse (or load cached) videos and photos, printing one line per video;
     -> videos ≥ 1 s and photos, in shooting order. Photos need vision, so --no-vision skips them."""
     live = live_photo_motion(files, photos) if vision else set()
@@ -63,7 +63,10 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
     print(f"Analysing {len(files)} clip(s)" + (f" and {len(photos)} photo(s)" if photos and vision else "")
           + f" in {folder} ..." + (f" ({len(live)} Live Photo motion clip(s) kept with their photos)" if live else ""))
     clips = []
+    total = len(files) + .2 * len(photos)
+    tell = progress or (lambda share, msg: None)               # the app's progress bar
     for i, f in enumerate(files, 1):
+        tell((i - 1) / max(total, 1), f"Watching {f.name}")
         t0 = time.time()
         c = analyse_clip(f, scorer, folder / C.OUTPUT_DIR / "cache", tag, refresh, vision=vision, tagger=tagger,
                          people=people)
@@ -75,7 +78,8 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
         print(f"  [{i}/{len(files)}] {f.name} {c.duration:6.1f}s  {time.time() - t0:5.1f}s  "
               f"{'; '.join(extra)}")
     stills, skipped = [], []
-    for f in (photos if vision else []):
+    for i, f in enumerate(photos if vision else []):
+        tell((len(files) + .2 * i) / max(total, 1), f"Looking at {f.name}")
         try:
             stills.append(analyse_photo(f, scorer, folder / C.OUTPUT_DIR / "cache", tag, refresh, people))
         except Exception as e:  # unreadable file, or HEIC without the photos extra
