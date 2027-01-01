@@ -155,9 +155,14 @@ def flow_checks() -> dict:
     """Optical flow on the three no-telemetry clips: subject vs pan vs shake."""
     obj, pan, shaky = clips = [analyse.analyse_clip(DATA / n, None, DATA / ".cache", "test", refresh=True)
                                for n in ("IMG_0002.MOV", "IMG_0003.MOV", "IMG_0004.MOV")]
+    with contextlib.redirect_stdout(io.StringIO()):
+        together = {c.path.name: c for c in cli.analyse_folder(DATA, [c.path for c in clips], None, "together", True, True)}
+    same = all(c.events == together[c.path.name].events and all(np.array_equal(v, together[c.path.name].feats[k], equal_nan=True) for k, v in c.feats.items())
+               for c in clips)
     compute(clips)
     mid = lambda a: float(a[10:-10].mean())                 # skip the first and last second
     return {
+        "clips analysed side by side give the same numbers": same,
         "moving subject outscores a camera pan": mid(obj.feats["subject_motion"]) > 5 * mid(pan.feats["subject_motion"]) + 0.05,
         "smooth pan is not shake (no gyro)": mid(pan.gates["handling"]) > 0.9,
         "static camera is not shake (no gyro)": mid(obj.gates["handling"]) > 0.9,

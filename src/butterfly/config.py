@@ -6,6 +6,8 @@ OUTPUT_DIR = ".butterfly"  # Butterfly's folder inside the footage folder: cache
 PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HEIC needs the photos extra
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
 
+ANALYSE_TOGETHER = 3     # clips analysed side by side
+
 # ---------------------------------------------------------------- vision
 VISION_FPS = 2.0         # frames per second sampled for vision
 VISION_WIDTH = 480       # decode width for vision frames (Apple's picture score turns erratic below this)

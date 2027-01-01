@@ -12,6 +12,7 @@ import numpy as np
 from scipy.ndimage import laplace, uniform_filter1d
 
 from . import config as C
+from .weights import GPU
 
 
 # ------------------------------------------------------------------ frames
@@ -184,7 +185,7 @@ class ClipScorer:
 
     def score(self, frames: np.ndarray) -> dict:
         torch = self.torch
-        with torch.no_grad():
+        with GPU, torch.no_grad():
             e = self.model.encode_image(self._prep(frames)).float()
             e = e / e.norm(dim=-1, keepdim=True)
             sp, sn, sa = e @ self.pos.T, e @ self.neg.T, e @ self.aes.T
@@ -195,9 +196,9 @@ class ClipScorer:
             aesthetic = sa[:, 0] - sa[:, 1]
             under = torch.softmax(self.scale * e @ self.water.T, dim=1)[:, :len(C.UNDERWATER_PROMPTS)].sum(dim=1)
             body = (e @ self.body.T).max(dim=1).values - (e @ self.clear.T).max(dim=1).values
-        return {"semantic": semantic.cpu().numpy(), "body": body.cpu().numpy(), "clip_bad": bad.cpu().numpy(),
-                "aesthetic": aesthetic.cpu().numpy(), "underwater": under.cpu().numpy(),
-                "embedding": e.half().cpu().numpy()}
+            return {"semantic": semantic.cpu().numpy(), "body": body.cpu().numpy(), "clip_bad": bad.cpu().numpy(),
+                    "aesthetic": aesthetic.cpu().numpy(), "underwater": under.cpu().numpy(),
+                    "embedding": e.half().cpu().numpy()}
 
 
 # ------------------------------------------------------------------ per clip

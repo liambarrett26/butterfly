@@ -123,6 +123,15 @@ def engine_checks(tmp: Path) -> dict:
         "engine: a tall photo gets a filled background": photo[15, 18, 32] > 185 and photo[15, 18, 2] > 30,
         "engine: the title appears": np.abs(words[45] - plain[45]).max() > 60,
     }
+    many = [Cut("clock.mp4", .5 + i, .8, transition="fade" if i % 3 == 1 else "cut", tdur=.3) for i in range(8)]
+    lanes_for, shown = engine.lanes_for, {}
+    try:
+        for n in (1, 3):
+            engine.lanes_for = lambda w, h, n=n: n
+            shown[n] = render(many)
+    finally:
+        engine.lanes_for = lanes_for
+    ok["engine: painting in three stretches at once gives the same reel"] = shown[1].shape == shown[3].shape and np.abs(shown[1] - shown[3]).max() < 6 or float(np.abs(shown[1] - shown[3]).max())
     bare, marked = render([Cut("clock.mp4", 1, 1), Cut("clock.mp4", 5, 3)], 180), render([Cut("clock.mp4", 1, 1), Cut("clock.mp4", 5, 3)], 180, logo=True)
     off = np.abs(marked - bare).max((1, 2))
     ok["logo: glass over the closing shot only, same length"] = len(bare) == len(marked) and off[:29].max() < 6 and off[75] > 25

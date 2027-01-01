@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from . import config as C
-from .weights import local_first
+from .weights import GPU, local_first
 
 SR = 16000  # AST's sample rate
 
@@ -40,9 +40,9 @@ class AudioTagger:
         for i in range(0, len(starts), 16):
             batch = [x[s:s + win] for s in starts[i:i + 16]]
             inp = self.fe(batch, sampling_rate=SR, return_tensors="pt")
-            with self.torch.no_grad():
+            with GPU, self.torch.no_grad():
                 logits = self.model(**{k: v.to(self.device) for k, v in inp.items()}).logits
-            probs.append(self.torch.sigmoid(logits).cpu().numpy())
+                probs.append(self.torch.sigmoid(logits).cpu().numpy())
         p = np.concatenate(probs) if probs else np.zeros((0, 1))
         t = (np.array(starts) + win / 2) / SR
         return t, {g: (p[:, ids].max(axis=1) if len(p) and ids else np.zeros(len(t))) for g, ids in self.groups.items()}

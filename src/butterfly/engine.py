@@ -9,6 +9,7 @@ rest. Frames are composed in parallel, in order, and never all held in memory.
 from __future__ import annotations
 
 import math
+import os
 import platform
 import queue
 import subprocess
@@ -123,7 +124,7 @@ class Frames:
     def __init__(self, c: Cut, path: Path, p: Project, n0: int, n1: int, w: int, h: int, tmp: Path, luts: dict, cache=None, draft: bool = False):
         self.c, self.n0, self.count = c, n0, n1 - n0
         self.proc, self.ended = None, False
-        cube = write_cube(tmp / f"grade_{c.id}.cube", c.grade if p.auto_colour else {}, p.look, p.look_amount)
+        cube = write_cube(tmp / f"grade_{c.id}_{id(self)}.cube", c.grade if p.auto_colour else {}, p.look, p.look_amount)
         grade = f"scale=in_color_matrix=bt709:in_range=tv:{EXACT},format=gbrp,lut3d=file='{cube}':interp=tetrahedral,format=bgr24"
         if c.kind == "photo":
             self._photo(path, w, h, grade)
@@ -656,6 +657,12 @@ def _encoder(w: int, h: int, draft: bool) -> list[str]:
     return ["-c:v", "libx264", "-preset", "ultrafast" if draft else "veryfast", "-crf", "23" if draft else "18"]
 
 
+def lanes_for(w: int, h: int) -> int:
+    """How many stretches of the reel to paint side by side: what the processor and memory comfortably hold."""
+    cores = os.cpu_count() or 4
+    return max(1, min(cores // 4, 4 if w * h < 2e6 else 3 if w * h < 4e6 else 2))
+
+
 def frame_plan(p: Project) -> tuple[list[int], int]:
     """Frame number where each cut starts, and the total."""
     edges = np.round(np.concatenate([[0], np.cumsum([c.dur for c in p.cuts])]) * FPS).astype(int)
@@ -706,7 +713,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             return subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-",
                                      "-vf", f"scale=in_range=pc:out_color_matrix=bt709:out_range=tv:{EXACT},format=yuv420p", *how, *ENCODER_TAGS, str(path)],
                                     stdin=subprocess.PIPE, stderr=errf)
-        live: dict[int, tuple[Frames, queue.Queue, threading.Event]] = {}
+        halt = threading.Event()                                   # one part failed or was cancelled: stop them all
 
         def feed(fr: Frames, q: queue.Queue, stop: threading.Event, k0: int):
             try:
@@ -725,7 +732,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             finally:
                 fr.close()
 
-        def open_cut(i, lo):
+        def open_cut(live, i, lo):
             a = starts[i] - half[i]
             b = ends[i] + (half[i + 1] if i + 1 < len(half) else 0)
             c = p.cuts[i]
@@ -734,7 +741,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             threading.Thread(target=feed, args=(fr, q, stop, max(lo - a, 0)), daemon=True).start()
             live[i] = (fr, q, stop)
 
-        def pull(i):
+        def pull(live, i):
             x = live[i][1].get(timeout=120)
             if isinstance(x, Exception):
                 raise x
@@ -770,32 +777,46 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
         strips: dict[int, tuple[int, int] | None] = {}
         joins = [starts[i] - half[i] for i in range(len(p.cuts))] + [total]     # where each cut first shows
         painted, work = [0], [total]
+        lanes = lanes_for(w, h)
         enc: list[subprocess.Popen] = []
 
         def paint(first: int, last: int, path_of) -> None:
             """Compose cuts first..last. path_of(i) -> a file to start at cut i, or None to carry on with the one before."""
+            live: dict[int, tuple[Frames, queue.Queue, threading.Event]] = {}
+            try:
+                _paint(live, first, last, path_of)
+            except BaseException:
+                halt.set()
+                raise
+            finally:
+                for _, _, stop in live.values():
+                    stop.set()
+
+        def _paint(live, first, last, path_of) -> None:
             pending: list = []                                     # (future, encoder)
+            mine = None
             todo = iter(range(max(first - (half[first] > 0), 0), last + 1))
             nxt = next(todo, None)
             i = first - 1
             for n in range(joins[first], joins[last + 1]):
-                if cancel is not None and cancel.is_set():
+                if halt.is_set() or cancel is not None and cancel.is_set():
                     raise Cancelled
                 while nxt is not None and (len(live) < 3 or joins[nxt] <= n):    # keep two cuts warming up
-                    open_cut(nxt, joins[first])
+                    open_cut(live, nxt, joins[first])
                     live_mode[nxt], strips[nxt] = live[nxt][0].mode, live[nxt][0].strip
                     nxt = next(todo, None)
                 while i < last and n >= joins[i + 1]:
                     i += 1
                     path = path_of(i)
                     if path is not None:
-                        enc.append(encoder(path))
+                        mine = encoder(path)
+                        enc.append(mine)
                 a, b = starts[i] - half[i], starts[i] + half[i]
-                other = pull(i - 1) if i and n < b else None
+                other = pull(live, i - 1) if i and n < b else None
                 prog = (n - a + .5) / max(b - a, 1)
                 for j in [j for j in live if j < i and not (j == i - 1 and n < b)]:
                     live.pop(j)[2].set()
-                pending.append((pool.submit(compose, n, i, pull(i), other, prog), enc[-1]))
+                pending.append((pool.submit(compose, n, i, pull(live, i), other, prog), mine))
                 if len(pending) > 2 * workers:
                     f, to = pending.pop(0)
                     to.stdin.write(f.result())
@@ -804,8 +825,30 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
                     progress(.97 * painted[0] / work[0], f"Cut {i + 1} of {len(p.cuts)}")
             for f, to in pending:
                 to.stdin.write(f.result())
-            for j in list(live):
-                live.pop(j)[2].set()
+
+        def split(cuts: list[int], parts: int) -> list[tuple[int, int]]:
+            """Runs of neighbouring cuts -> about `parts` stretches of similar length, parted at plain cuts where possible."""
+            runs: list[list[int]] = []
+            for i in cuts:
+                if runs and runs[-1][-1] == i - 1:
+                    runs[-1].append(i)
+                else:
+                    runs.append([i])
+            size = lambda a: joins[a[-1] + 1] - joins[a[0]]
+            while len(runs) < parts and len(big := max(runs, key=size)) > 1 and size(big) > 4 * FPS:
+                mid = joins[big[0]] + size(big) / 2
+                at = min(range(1, len(big)), key=lambda k: abs(joins[big[k]] - mid) + (FPS if half[big[k]] else 0))
+                k = runs.index(big)
+                runs[k:k + 1] = [big[:at], big[at:]]
+            return [(a[0], a[-1]) for a in runs]
+
+        def paint_all(stretches: list[tuple[int, int]], path_of) -> None:
+            """Paint stretches side by side: each has its own decoders and encoder."""
+            with ThreadPoolExecutor(lanes) as ex:
+                jobs = [ex.submit(paint, a, b, path_of) for a, b in stretches]
+                errors = [e for e in (j.exception() for j in jobs) if e is not None]
+            if errors:                                             # the first real one, not the stops it caused
+                raise next((e for e in errors if not isinstance(e, Cancelled)), errors[0])
 
         def finish_encoding() -> None:
             for e in enc:
@@ -832,28 +875,23 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
                 have = {k: cache.pieces.get(k) for k in keys}
                 new = [i for i, k in enumerate(keys) if have[k] is None and joins[i + 1] > joins[i]]
                 work[0] = max(sum(joins[i + 1] - joins[i] for i in new), 1)
-                at = 0
-                while at < len(new):                               # neighbours are painted together: they share decoded frames
-                    end = at
-                    while end + 1 < len(new) and new[end + 1] == new[end] + 1:
-                        end += 1
-                    paint(new[at], new[end], lambda i: tmp / f"{i}.h264")
-                    at = end + 1
+                paint_all(split(new, lanes) if new else [], lambda i: tmp / f"{i}.h264")
                 finish_encoding()
                 for i in new:
                     have[keys[i]] = (tmp / f"{i}.h264").read_bytes()
                 cache.keep_pieces({k: v for k, v in have.items() if v})
                 silent.write_bytes(b"".join(have[k] or b"" for k in keys))
             else:
-                silent = tmp / "video.mp4"
-                paint(0, len(p.cuts) - 1, lambda i: None if i else silent)
+                stretches = split([i for i in range(len(p.cuts)) if joins[i + 1] > joins[i]], lanes)
+                files = {a: tmp / f"part{a}.mp4" for a, _ in stretches}
+                paint_all(stretches, files.get)
                 finish_encoding()
+                silent = tmp / "video.txt"
+                silent.write_text("".join(f"file '{f.name}'\n" for f in files.values()))
         except BrokenPipeError:
             errf.seek(0)
             raise RuntimeError(f"encoding failed: {errf.read().decode(errors='replace')[-800:]}") from None
         finally:
-            for _, _, stop in live.values():
-                stop.set()
             for e in enc:
                 if e.poll() is None:
                     e.kill()
@@ -863,7 +901,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
         wav = sound.result()
         out.parent.mkdir(parents=True, exist_ok=True)
         part = out.with_name(out.stem + ".part" + out.suffix)
-        r = subprocess.run(["ffmpeg", "-y", "-v", "error", *(["-r", str(FPS), "-f", "h264"] if pieces else []), "-i", str(silent), "-i", str(wav), "-map", "0:v", "-map", "1:a",
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", *(["-r", str(FPS), "-f", "h264"] if pieces else ["-f", "concat"]), "-i", str(silent), "-i", str(wav), "-map", "0:v", "-map", "1:a",
                             "-c", "copy", "-movflags", "+faststart", str(part)], capture_output=True, text=True)
         if r.returncode:
             part.unlink(missing_ok=True)

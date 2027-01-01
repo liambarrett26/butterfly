@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 
 def local_first(load):
     """load() without touching the network; only if that fails, load() again with downloads allowed."""
@@ -19,3 +21,8 @@ def local_first(load):
     finally:
         constants.HF_HUB_OFFLINE = before
     return load()
+
+
+# Clips are analysed side by side, but Apple's GPU driver can crash when two threads use torch at once, even
+# on different models: whoever runs a model, or copies its answer back, holds this.
+GPU = threading.Lock()

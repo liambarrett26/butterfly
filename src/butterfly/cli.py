@@ -14,6 +14,7 @@ import argparse
 import shutil
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from . import config as C
@@ -65,18 +66,31 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
     clips = []
     total = len(files) + .2 * len(photos)
     tell = progress or (lambda share, msg: None)               # the app's progress bar
-    for i, f in enumerate(files, 1):
-        tell((i - 1) / max(total, 1), f"Watching {f.name}")
+
+    def watch(f: Path):
         t0 = time.time()
-        c = analyse_clip(f, scorer, folder / C.OUTPUT_DIR / "cache", tag, refresh, vision=vision, tagger=tagger,
-                         people=people)
-        if c.duration < 1.0:
-            continue
-        clips.append(c)
-        extra = [f"{len(c.events['drops'])} drop(s)"] if c.events.get("drops") else []
-        extra += c.notes
-        print(f"  [{i}/{len(files)}] {f.name} {c.duration:6.1f}s  {time.time() - t0:5.1f}s  "
-              f"{'; '.join(extra)}")
+        return analyse_clip(f, scorer, folder / C.OUTPUT_DIR / "cache", tag, refresh, vision=vision, tagger=tagger, people=people), time.time() - t0
+
+    # side by side: while one clip is on the GPU, others decode. The longest first, so none is left running alone at the end
+    with ThreadPoolExecutor(C.ANALYSE_TOGETHER) as ex:
+        jobs = {ex.submit(watch, f): f for f in sorted(files, key=lambda f: -f.stat().st_size)}
+        try:
+            left = list(jobs.values())
+            tell(0, f"Watching {left[0].name}" if left else "")
+            for i, job in enumerate(as_completed(jobs), 1):
+                f = jobs[job]
+                c, took = job.result()
+                left.remove(f)
+                tell(i / max(total, 1), f"Watching {left[0].name}" if left else "")
+                if c.duration < 1.0:
+                    continue
+                clips.append(c)
+                extra = [f"{len(c.events['drops'])} drop(s)"] if c.events.get("drops") else []
+                extra += c.notes
+                print(f"  [{i}/{len(files)}] {f.name} {c.duration:6.1f}s  {took:5.1f}s  {'; '.join(extra)}")
+        except BaseException:
+            ex.shutdown(wait=False, cancel_futures=True)
+            raise
     stills, skipped = [], []
     for i, f in enumerate(photos if vision else []):
         tell((len(files) + .2 * i) / max(total, 1), f"Looking at {f.name}")

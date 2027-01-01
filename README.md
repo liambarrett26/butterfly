@@ -377,7 +377,7 @@ done. Fixes and tuning in between are patch releases.
 
 ### Verified
 
-Tested end-to-end on synthetic clips with injected telemetry (123 / 123 checks
+Tested end-to-end on synthetic clips with injected telemetry (125 / 125 checks
 passing, also in CI):
 
 | Situation | Expected | Result |
@@ -539,6 +539,8 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
     shot behind it. The last shot lingers to make room. `--no-logo` skips it.
   - Quick previews: only the cuts an edit touches are repainted, and 4K clips get
     small working copies in `.butterfly/proxies` (exports read the originals).
+  - Work runs side by side: three clips are analysed at once (the models take turns
+    on the GPU), and on bigger processors the reel is painted in several stretches.
   - A new compositor: whips, zooms, flashes, light leaks and fades, speed
     ramps, captions, titles, subject-following crops, and levelled horizons.
   - Automatic colour correction, with reds restored underwater, and six looks.
