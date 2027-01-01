@@ -12,7 +12,7 @@ import numpy as np
 
 from . import config as C
 from .gpmf import load_telemetry
-from .signals import audio_features, telemetry_features
+from .signals import audio_features, telemetry_features, upside_down
 from .vision import analyse_vision
 
 
@@ -121,7 +121,7 @@ def analyse_clip(path: Path, scorer, cache_dir: Path, tag: str, refresh: bool = 
         if tagger is not None:
             feats.update(tagger.tag(path, n))
 
-    vis = analyse_vision(path, scorer, people) if vision else {}
+    vis = analyse_vision(path, scorer, people, upside_down(feats)) if vision else {}
     if vis:
         grid = np.arange(n) * C.DT
         for k, v in vis.items():

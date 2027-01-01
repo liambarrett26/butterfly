@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-STREAMS = ["ACCL", "GYRO", "GRAV", "GPS9", "GPS5", "MWET"]
+STREAMS = ["ACCL", "GYRO", "GRAV", "IORI", "GPS9", "GPS5", "MWET"]
 GPS9_SCALES = np.array([1e7, 1e7, 1e3, 1e3, 1e2, 1, 1e3, 1e2, 1])
 
 
@@ -41,11 +41,12 @@ def _extract(path: Path) -> dict:
 def load_telemetry(path: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """Return {name: (t_seconds, values)} with values as float arrays.
 
-    Names: accel (N,3) m/s², gyro (N,3) rad/s, grav (N,3) unit, speed (N,) m/s, wet (N,)
+    Names: accel (N,3) m/s², gyro (N,3) rad/s, grav (N,3) unit, steady (N,4) quaternion: how far
+    HyperSmooth turned the picture away from the camera body, speed (N,) m/s, wet (N,)
     """
     streams = _extract(path)
     out = {}
-    for key, name in (("ACCL", "accel"), ("GYRO", "gyro"), ("GRAV", "grav")):
+    for key, name in (("ACCL", "accel"), ("GYRO", "gyro"), ("GRAV", "grav"), ("IORI", "steady")):
         if key in streams:
             s = streams[key]
             try:

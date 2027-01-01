@@ -17,12 +17,13 @@ from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
 
 from . import config as C
 from . import soundtrack as S
 from .analyse import Clip
 from .colour import HDR_TRANSFERS, photo_to_srgb, to_reel, write_lut
-from .engine import info_of, placement, source_span
+from .engine import info_of, placement, roll_zoom, source_span, source_times
 from .looks import measure
 from .project import STYLES, Cut, Project
 from .score import why
@@ -147,22 +148,38 @@ def smooth_path(pts: list, dur: float) -> list:
 
 # ------------------------------------------------------------------ finishing one cut
 
-def level(c: Clip, start: float, span: float) -> tuple[float, int]:
-    """(roll to apply in degrees, quarter turns) from the gravity vector, when the camera has one."""
+def tilt(c: Clip) -> np.ndarray | None:
+    """How far the picture is turned from upright, degrees per DT step (+ = needs turning clockwise); None without gravity."""
     if "grav_x" not in c.feats:
-        return 0.0, 0
-    lo, hi = int(start / C.DT), max(int((start + span) / C.DT), int(start / C.DT) + 1)
-    gx, gy = c.feats["grav_x"][lo:hi], c.feats["grav_y"][lo:hi]
-    if not len(gx) or math.hypot(float(gx.mean()), float(gy.mean())) < .6:
-        return 0.0, 0                                               # pointing up or down, or spinning: no horizon
-    ang = np.degrees(np.arctan2(gx, gy))
-    a = math.degrees(math.atan2(float(gx.mean()), float(gy.mean())))
-    turn = 2 if abs(a) > 150 else 0
-    a = (a + 180) % 360 - 180 if not turn else (a % 360) - 180
-    spread = float(np.ptp(np.unwrap(np.radians(ang)))) * 57.3
-    if abs(a) < C.LEVEL_MIN_DEG or abs(a) > C.LEVEL_MAX_DEG or spread > 20:
-        return 0.0, turn
-    return round(C.LEVEL_SIGN * a, 2), turn
+        return None
+    return np.degrees(np.unwrap(np.arctan2(c.feats["grav_x"], c.feats["grav_y"])))
+
+
+def level(c: Clip, cut: Cut) -> tuple[float, list, int]:
+    """(roll in degrees, its changes over the cut, quarter turns) that keep the horizon level, from the camera's gravity vector."""
+    a = tilt(c)
+    if a is None:
+        return 0.0, [], 0
+    t = np.arange(0, cut.dur + .1, .1)
+    at = np.clip(source_times(cut, t) / C.DT, 0, len(a) - 1)
+    idx = np.arange(len(a))
+    flat = np.hypot(c.feats["grav_x"], c.feats["grav_y"])
+    if np.interp(at, idx, flat).min() < .6:
+        return 0.0, [], 0                                           # pointing up or down: there is no horizon
+    a = np.interp(at, idx, gaussian_filter1d(a, C.LEVEL_SMOOTH_S / C.DT, mode="nearest"))
+    mid = float(np.median(a))
+    turn = 2 if abs((mid + 180) % 360 - 180) > 135 else 0
+    base = mid - ((mid - 90 * turn + 180) % 360 - 180)              # upright, or exactly upside down
+    a = a - base
+    lo, hi = C.LEVEL_OFF_DEG
+    worst = float(np.abs(a).max())
+    if worst < C.LEVEL_MIN_DEG or worst > hi:
+        return 0.0, [], turn
+    a = C.LEVEL_SIGN * np.clip(a, -C.LEVEL_MAX_DEG, C.LEVEL_MAX_DEG) * np.clip((hi - worst) / (hi - lo), 0, 1)
+    roll = round(float(a.mean()), 2)
+    if np.ptp(a) < .8:
+        return roll, [], turn
+    return roll, [[round(float(x), 2), round(float(y) - roll, 2)] for x, y in zip(t[::2], a[::2])], turn
 
 
 def sound_level(c: Clip, start: float, span: float) -> float:
@@ -186,6 +203,15 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
         return cut
     i, span = info_of(path), source_span(cut)
     w, h = p.size(1080)
+    under = None
+    if clip is not None and "underwater" in clip.feats:
+        lo, hi = int(cut.start / C.DT), max(int((cut.start + span) / C.DT), int(cut.start / C.DT) + 1)
+        under = float(clip.feats["underwater"][lo:hi].mean())
+    if clip is not None:
+        cut.roll, cut.sway, cut.turn = level(clip, cut)
+        if under is not None and under > .6:
+            cut.roll, cut.sway = 0.0, []                            # no horizon down there
+        cut.volume = sound_level(clip, cut.start, span)
     mode, dw, dh = placement(cut, i["w"], i["h"], w, h)
     crops = mode == "fill" and (dw > w * 1.03 or dh > h * 1.03)
     n = min(max(4, int(cut.dur * 2)), 8) if crops else 3
@@ -193,16 +219,7 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
     frames = sample(path, [cut.start + a * span for a in at], 320 if crops else 160)
     if not len(frames):
         return cut
-    under = None
-    if clip is not None and "underwater" in clip.feats:
-        lo, hi = int(cut.start / C.DT), max(int((cut.start + span) / C.DT), int(cut.start / C.DT) + 1)
-        under = float(clip.feats["underwater"][lo:hi].mean())
     cut.grade = measure(frames, under)
-    if clip is not None:
-        cut.roll, cut.turn = level(clip, cut.start, span)
-        if under is not None and under > .6:
-            cut.roll = 0.0                                          # no horizon down there
-        cut.volume = sound_level(clip, cut.start, span)
     if cut.turn == 2:
         frames = frames[:, ::-1, ::-1]
     if crops:

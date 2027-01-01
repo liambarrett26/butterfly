@@ -119,6 +119,10 @@ class Frames:
         i = info_of(path)
         sw, sh = (i["h"], i["w"]) if c.turn % 2 else (i["w"], i["h"])
         self.mode, self.w, self.h = placement(c, sw, sh, w, h)
+        if self.mode == "fill" and min(w, h) >= 1000:             # levelling zooms in: decode that much bigger, so it stays sharp
+            k = min(roll_zoom(c, self.w, self.h, w, h), sw / self.w)
+            if k > 1.04:
+                self.w, self.h = round(self.w * k / 2) * 2, round(self.h * k / 2) * 2
         src = source_times(c, np.arange(n0, n1) / FPS)
         src = np.clip(src, 0, max(i["dur"] - .05, 0))
         slow = float(speed_at(c, np.arange(n0, n1) / FPS).min())
@@ -235,6 +239,22 @@ class FrameCache:
 
 # ------------------------------------------------------------------ one layer
 
+def roll_at(c: Cut, t: float) -> float:
+    if not c.sway:
+        return c.roll
+    s = np.asarray(c.sway, float)
+    return c.roll + float(np.interp(t, s[:, 0], s[:, 1]))
+
+
+def roll_zoom(c: Cut, iw: float, ih: float, w: int, h: int) -> float:
+    """Zoom (on top of filling the frame) that keeps the corners covered at the cut's steepest correction."""
+    steepest = max([abs(c.roll)] + [abs(c.roll + y) for _, y in c.sway])
+    if not steepest:
+        return 1.0
+    r, base = math.radians(steepest), max(w / iw, h / ih)
+    return max((w * math.cos(r) + h * math.sin(r)) / (iw * base), (h * math.cos(r) + w * math.sin(r)) / (ih * base), 1.0)
+
+
 def focus_at(c: Cut, t: float) -> tuple[float, float]:
     if not c.focus:
         return .5, .5
@@ -253,9 +273,9 @@ def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: 
         z *= 1 + 2 * PAN_MOVE
         dx = PAN_MOVE * (1 - 2 * u) * (1 if c.move == "right" else -1)
     ih, iw = img.shape[:2]
-    if c.roll:                                                  # zoom just enough to hide the corners
-        r = abs(math.radians(c.roll))
-        z *= math.cos(r) + max(w / h, h / w) * math.sin(r)
+    roll = roll_at(c, t) if mode == "fill" else 0.0
+    if mode == "fill":
+        z *= roll_zoom(c, iw, ih, w, h)                         # constant over the cut, so the picture never breathes
     if mode == "fit":
         sm = cv2.resize(img, (max(w // 16, 2), max(h // 16, 2)), interpolation=cv2.INTER_AREA) if abs(iw / ih - w / h) < .05 else \
             _cover(img, max(w // 16, 2), max(h // 16, 2))
@@ -274,16 +294,17 @@ def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: 
     s = base * z
     fx, fy = focus_at(c, t)
     vw, vh = w / s, h / s                                        # visible source window
+    a = math.radians(roll)
+    vw, vh = vw * math.cos(a) + vh * abs(math.sin(a)), vh * math.cos(a) + vw * abs(math.sin(a))   # what the turned window covers
     cx = np.clip(fx * iw, vw / 2, iw - vw / 2) if iw > vw else iw / 2
     cy = np.clip(fy * ih, vh / 2, ih - vh / 2) if ih > vh else ih / 2
     cx += dx * iw / max(z, 1)
     cx = float(np.clip(cx, vw / 2, iw - vw / 2)) if iw > vw else iw / 2
-    if not c.roll and abs(s - 1) < 1e-4:
+    if not roll and abs(s - 1) < 1e-4:
         x0, y0 = int(round(cx - w / 2)), int(round(cy - h / 2))
         out = img[y0:y0 + h, x0:x0 + w]
         if out.shape[:2] == (h, w):
             return out
-    a = math.radians(c.roll)
     ca, sa = math.cos(a) * s, math.sin(a) * s
     m = np.array([[ca, -sa, w / 2 - ca * cx + sa * cy], [sa, ca, h / 2 - sa * cx - ca * cy]], np.float32)
     return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR if s > .6 else cv2.INTER_AREA, borderMode=cv2.BORDER_REFLECT_101)
