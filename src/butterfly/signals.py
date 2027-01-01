@@ -75,6 +75,7 @@ def telemetry_features(tel: dict, n: int) -> tuple[dict, dict]:
         ref /= np.linalg.norm(ref) or 1
         ang = np.degrees(np.arccos(np.clip(gv @ ref, -1, 1)))
         f["tumble"] = bin_mean(t, ang, n)
+        f["grav_x"], f["grav_y"] = bin_mean(t, gv[:, 0], n), bin_mean(t, gv[:, 1], n)   # picture's down direction: levels the horizon
 
     if "speed" in tel:
         t, v = tel["speed"]

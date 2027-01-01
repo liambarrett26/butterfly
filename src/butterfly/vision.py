@@ -153,6 +153,7 @@ class ClipScorer:
             self.pos = enc(C.POSITIVE_PROMPTS)
             self.neg = enc(C.NEGATIVE_PROMPTS)
             self.aes = enc([C.AESTHETIC_POS, C.AESTHETIC_NEG])
+            self.water = enc(C.UNDERWATER_PROMPTS + C.ABOVE_WATER_PROMPTS)
         self.scale = float(self.model.logit_scale.exp().item()) if hasattr(self.model, "logit_scale") else 100.0
         print(f"  CLIP {model_name} ({pretrained or 'random'}) on {self.device}", file=sys.stderr)
 
@@ -179,8 +180,10 @@ class ClipScorer:
             probs = torch.softmax(self.scale * torch.cat([sp, sn], dim=1), dim=1)
             bad = probs[:, sp.shape[1]:].sum(dim=1)
             aesthetic = sa[:, 0] - sa[:, 1]
+            under = torch.softmax(self.scale * e @ self.water.T, dim=1)[:, :len(C.UNDERWATER_PROMPTS)].sum(dim=1)
         return {"semantic": semantic.cpu().numpy(), "clip_bad": bad.cpu().numpy(),
-                "aesthetic": aesthetic.cpu().numpy(), "embedding": e.half().cpu().numpy()}
+                "aesthetic": aesthetic.cpu().numpy(), "underwater": under.cpu().numpy(),
+                "embedding": e.half().cpu().numpy()}
 
 
 # ------------------------------------------------------------------ per clip

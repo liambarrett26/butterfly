@@ -1,7 +1,7 @@
 """All tunable settings live here."""
 
 DT = 0.1                 # analysis timeline resolution (s)
-CACHE_VERSION = 11        # bump to invalidate cached analyses
+CACHE_VERSION = 12        # bump to invalidate cached analyses
 OUTPUT_DIR = ".butterfly"  # Butterfly's folder inside the footage folder: cache/ and report/
 PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HEIC needs the photos extra
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
@@ -54,6 +54,10 @@ NEGATIVE_PROMPTS = [
     "a plain overexposed white image",
     "empty murky water",   # not "…underwater view…": that also matched animals and a clear seabed
 ]
+
+# Which cuts need underwater colour correction
+UNDERWATER_PROMPTS = ["a photo taken underwater, below the surface"]
+ABOVE_WATER_PROMPTS = ["a photo taken above the water surface", "a photo of land, people or buildings", "a photo of the sky"]
 
 AESTHETIC_POS = "a beautiful, well composed award-winning travel photograph"
 AESTHETIC_NEG = "a boring, badly framed photo of nothing in particular"
@@ -152,6 +156,10 @@ PHOTO_ZOOM = 0.08        # Ken Burns: zoom 1.00 → 1 + this over a photo's slot
 SLOWMO_MIN_FPS = 100     # clips shot at this frame rate or faster can play slowed down…
 SLOWMO_SPEED = 0.5       # …at this speed (0.5 = half; atempo needs >= 0.5)…
 SLOWMO_MAX_CUTS = 2      # …for at most this many of the reel's best cuts
+
+LEVEL_MIN_DEG = 1.5      # horizon levelling: tilts smaller than this are left alone…
+LEVEL_MAX_DEG = 14.0     # …and bigger ones are treated as deliberate
+LEVEL_SIGN = 1.0         # direction that levels the picture for GoPro's GRAV axes
 
 TITLE_DIM = 0.45         # day title cards: brightness of the blurred background frame
 

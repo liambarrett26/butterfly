@@ -114,7 +114,7 @@ def analyse_photo(path: Path, scorer, cache_dir: Path, tag: str, refresh: bool =
     clip.feats = {k: v.astype(float) for k, v in m.items() if k != "change"}   # no "change" for a still
     if scorer is not None:
         s = scorer.score(frame)
-        clip.feats.update({k: s[k].astype(float) for k in ("semantic", "clip_bad", "aesthetic")})
+        clip.feats.update({k: s[k].astype(float) for k in ("semantic", "clip_bad", "aesthetic", "underwater")})
         clip.emb_t, clip.emb = np.zeros(1), s["embedding"]
     if people is not None:
         clip.feats.update(people.detect(frame))

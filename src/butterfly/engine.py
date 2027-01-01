@@ -1,0 +1,727 @@
+"""The compositor: turns a Project into a finished video.
+
+Every output frame is composed here rather than by chaining ffmpeg filters, so transitions, speed
+ramps, subject-following crops, beat punches and titles share one clock and land on exact frames.
+ffmpeg decodes (with the cut's colour grade baked into a LUT) and encodes; numpy and OpenCV do the
+rest. Frames are composed in parallel, in order, and never all held in memory.
+"""
+
+from __future__ import annotations
+
+import math
+import platform
+import queue
+import subprocess
+import tempfile
+import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+
+from . import soundtrack as S
+from .colour import ENCODER_TAGS, HDR_TRANSFERS, photo_to_srgb, probe_colour, to_reel, write_lut
+from .looks import write_cube
+from .project import FPS, STYLES, Cut, Project
+from .vision import display_size
+
+ASSETS = Path(__file__).parent / "assets"
+ZOOM_MOVE = 0.06            # slow push in / out over a cut
+PAN_MOVE = 0.05             # slow sideways drift, share of the frame
+RAMP_FAST, RAMP_S = 4.0, 0.45   # speed ramps: peak speed-up, and seconds to settle
+TITLE_S = 2.8
+
+
+class Cancelled(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ time
+
+def speed_at(c: Cut, t: np.ndarray) -> np.ndarray:
+    """Playback speed at t seconds into the cut (also defined just outside it, for transitions)."""
+    v = np.full(np.shape(t), c.speed, float)
+    w = min(RAMP_S, c.dur * .4)
+    rush = lambda u: 1 + (RAMP_FAST - 1) * np.clip(1 - u / w, 0, 1) ** 2
+    if c.ramp in ("in", "punch"):
+        v = v * rush(np.clip(t, 0, None))
+    if c.ramp in ("out", "punch"):
+        v = v * rush(np.clip(c.dur - t, 0, None))
+    return v
+
+
+def source_span(c: Cut) -> float:
+    """Seconds of source the cut uses."""
+    t = np.linspace(0, c.dur, 241)
+    return float(np.trapezoid(speed_at(c, t), t))
+
+
+def source_times(c: Cut, t: np.ndarray) -> np.ndarray:
+    """Output seconds into the cut -> source seconds. c.start plays at t = 0."""
+    g = np.linspace(min(float(t.min()), 0) - 1e-6, max(float(t.max()), c.dur) + 1e-6, 600)
+    v = speed_at(c, g)
+    acc = np.concatenate([[0], np.cumsum((v[1:] + v[:-1]) / 2 * np.diff(g))])
+    return c.start + np.interp(t, g, acc) - np.interp(0.0, g, acc)
+
+
+def ease(x):
+    x = np.clip(x, 0, 1)
+    return x * x * x * (x * (6 * x - 15) + 10)
+
+
+# ------------------------------------------------------------------ sources
+
+@lru_cache(maxsize=512)
+def _probe(path: str, mtime: float) -> dict:
+    import json
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,avg_frame_rate",
+                          "-of", "json", path], capture_output=True, text=True, check=True).stdout
+    d = json.loads(out)
+    fps = 0.0
+    for s in d.get("streams", []):
+        if s.get("codec_type") == "video":
+            a, _, b = s.get("avg_frame_rate", "0/1").partition("/")
+            fps = float(a) / float(b or 1) if float(b or 1) else 0.0
+            break
+    w, h = display_size(Path(path))
+    return {"dur": float(d["format"].get("duration", 0)), "fps": fps or 30.0, "w": w, "h": h,
+            "audio": any(s.get("codec_type") == "audio" for s in d.get("streams", [])), "colour": probe_colour(Path(path))}
+
+
+def info_of(path: Path) -> dict:
+    return _probe(str(path), path.stat().st_mtime)
+
+
+def placement(c: Cut, sw: int, sh: int, w: int, h: int) -> tuple[str, int, int]:
+    """-> (mode, decode width, decode height). 'fill' covers the frame and crops; 'fit' shows it all
+    over a blurred copy. Auto fills unless that would throw away most of the picture upright-in-wide."""
+    mode = c.fit
+    if mode == "auto":
+        keep = min((sw / sh) / (w / h), (w / h) / (sw / sh))          # share of the picture a crop keeps
+        mode = "fill" if keep > .6 or (sw > sh and h > w) else "fit"
+    k = max(w / sw, h / sh) if mode == "fill" else min(w / sw, h / sh)
+    return mode, max(2, round(sw * k / 2) * 2), max(2, round(sh * k / 2) * 2)
+
+
+class Frames:
+    """Decoded, graded frames of one cut for output frames n0..n1 (relative to the cut's start)."""
+
+    def __init__(self, c: Cut, path: Path, p: Project, n0: int, n1: int, w: int, h: int, tmp: Path, luts: dict, cache=None):
+        self.c, self.n0, self.count = c, n0, n1 - n0
+        self.proc = None
+        cube = write_cube(tmp / f"grade_{c.id}.cube", c.grade if p.auto_colour else {}, p.look, p.look_amount)
+        grade = f"scale=in_color_matrix=bt709:in_range=tv,format=gbrp,lut3d=file='{cube}':interp=tetrahedral,format=bgr24"
+        if c.kind == "photo":
+            self._photo(path, w, h, grade)
+            return
+        i = info_of(path)
+        sw, sh = (i["h"], i["w"]) if c.turn % 2 else (i["w"], i["h"])
+        self.mode, self.w, self.h = placement(c, sw, sh, w, h)
+        src = source_times(c, np.arange(n0, n1) / FPS)
+        src = np.clip(src, 0, max(i["dur"] - .05, 0))
+        slow = float(speed_at(c, np.arange(n0, n1) / FPS).min())
+        self.rate = min(max(FPS, math.ceil(FPS / slow / 10 - 1e-6) * 10 if slow < .99 else FPS), max(round(i["fps"]), FPS))
+        t0 = max(float(src[0]) - .02, 0)
+        self.index = np.maximum(np.round((src - t0) * self.rate), 0).astype(int)
+        self.need = int(self.index[-1]) + 1
+        key = (str(path), round(t0, 3), self.need, self.rate, self.w, self.h, c.turn, str(sorted(c.grade.items())) if p.auto_colour else "",
+               p.look, round(p.look_amount, 3))
+        self.cache, self.key = cache, key
+        self.store = cache.get(key) if cache is not None else None
+        self.filling: list | None = [] if cache is not None and self.store is None else None
+        if self.store is None:
+            turn = {0: "", 1: "transpose=1,", 2: "hflip,vflip,", 3: "transpose=2,"}[c.turn]
+            vf = (f"fps={self.rate},{turn}" + to_reel(i["colour"], self.w, self.h, luts)
+                  + f",scale={self.w}:{self.h}:flags=bicubic,setsar=1,{grade}")
+            cmd = ["ffmpeg", "-v", "error"] + (["-hwaccel", "videotoolbox"] if platform.system() == "Darwin" else [])
+            cmd += ["-ss", f"{t0:.4f}", "-i", str(path), "-map", "0:v:0", "-frames:v", str(self.need), "-vf", vf,
+                    "-f", "rawvideo", "-"]
+            self.err = tempfile.TemporaryFile()
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self.err, bufsize=self.w * self.h * 3)
+        self.at, self.cur, self.prev = -1, None, None
+
+    def _photo(self, path, w, h, grade):
+        from PIL import Image
+        from .photos import open_photo
+        im = photo_to_srgb(open_photo(path)[0])
+        if self.c.turn:
+            im = im.transpose({1: Image.Transpose.ROTATE_270, 2: Image.Transpose.ROTATE_180, 3: Image.Transpose.ROTATE_90}[self.c.turn])
+        self.mode, self.w, self.h = placement(self.c, *im.size, w, h)
+        k = 1.12 if self.mode == "fill" else 1.0                       # a little spare resolution for the slow zoom
+        im = im.resize((round(self.w * k), round(self.h * k)), Image.Resampling.LANCZOS)
+        r = subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{im.width}x{im.height}", "-i", "-",
+                            "-vf", grade.split(",", 1)[1], "-f", "rawvideo", "-"], input=np.asarray(im).tobytes(), capture_output=True)
+        if r.returncode:
+            raise RuntimeError(f"can't grade {path.name}: {r.stderr.decode()[-300:]}")
+        self.still = np.frombuffer(r.stdout, np.uint8).reshape(im.height, im.width, 3)
+
+    def _read(self) -> np.ndarray | None:
+        size = self.w * self.h * 3
+        buf = self.proc.stdout.read(size)
+        return np.frombuffer(buf, np.uint8).reshape(self.h, self.w, 3) if len(buf) == size else None
+
+    def _advance(self) -> bool:
+        if self.store is not None:
+            if self.at + 1 >= len(self.store):
+                return False
+            import cv2
+            f = cv2.imdecode(self.store[self.at + 1], cv2.IMREAD_COLOR)
+        else:
+            f = self._read()
+            if f is None:
+                return False
+            if self.filling is not None:
+                import cv2
+                self.filling.append(cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 88])[1])
+        self.prev, self.cur, self.at = self.cur, f, self.at + 1
+        return True
+
+    def get(self, k: int) -> np.ndarray:
+        """The k-th frame (call in order). Sped-up moments blend the frames they skip, like a longer shutter."""
+        if self.c.kind == "photo":
+            return self.still
+        want, step = int(self.index[k]), int(self.index[k] - self.index[max(k - 1, 0)])
+        acc, got = None, 0
+        while self.at < want:
+            if not self._advance():
+                break
+            if step >= 2 and self.cur is not None and want - self.at < 4:
+                acc = self.cur.astype(np.uint16) if acc is None else acc + self.cur
+                got += 1
+        if self.cur is None:
+            self.close()
+            msg = ""
+            if self.proc:
+                self.err.seek(0)
+                msg = self.err.read().decode(errors="replace")[-400:]
+            raise RuntimeError(f"no picture from {self.c.source} at {self.c.start:.1f} s {msg}")
+        return (acc // got).astype(np.uint8) if got > 1 else self.cur
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+        if self.proc:
+            self.proc.stdout.close()
+            self.proc.wait()
+        if getattr(self, "filling", None) and len(self.filling) >= self.need * .9:
+            self.cache.put(self.key, self.filling)
+
+
+class FrameCache:
+    """Recently decoded cuts as JPEGs, so a re-render after a small edit only decodes what changed."""
+
+    def __init__(self, limit_mb: int = 600):
+        self.limit, self.used, self.d, self.lock = limit_mb * 2 ** 20, 0, OrderedDict(), threading.Lock()
+
+    def get(self, key):
+        with self.lock:
+            if key in self.d:
+                self.d.move_to_end(key)
+                return self.d[key]
+        return None
+
+    def put(self, key, frames):
+        size = sum(f.nbytes for f in frames)
+        with self.lock:
+            if key in self.d or size > self.limit:
+                return
+            self.d[key] = frames
+            self.used += size
+            while self.used > self.limit:
+                self.used -= sum(f.nbytes for f in self.d.popitem(last=False)[1])
+
+
+# ------------------------------------------------------------------ one layer
+
+def focus_at(c: Cut, t: float) -> tuple[float, float]:
+    if not c.focus:
+        return .5, .5
+    f = np.asarray(c.focus, float)
+    return float(np.interp(t, f[:, 0], f[:, 1])), float(np.interp(t, f[:, 0], f[:, 2]))
+
+
+def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: int) -> np.ndarray:
+    """Place a decoded frame on the w×h canvas: crop or surround, level, slow move and beat kick."""
+    import cv2
+    u = float(np.clip(t / max(c.dur, 1e-6), -.2, 1.2))
+    z, dx = 1.0 + kick, 0.0
+    if c.move in ("in", "out"):
+        z *= 1 + ZOOM_MOVE * max(u if c.move == "in" else 1 - u, 0)
+    elif c.move in ("left", "right"):
+        z *= 1 + 2 * PAN_MOVE
+        dx = PAN_MOVE * (1 - 2 * u) * (1 if c.move == "right" else -1)
+    ih, iw = img.shape[:2]
+    if c.roll:                                                  # zoom just enough to hide the corners
+        r = abs(math.radians(c.roll))
+        z *= math.cos(r) + max(w / h, h / w) * math.sin(r)
+    if mode == "fit":
+        sm = cv2.resize(img, (max(w // 16, 2), max(h // 16, 2)), interpolation=cv2.INTER_AREA) if abs(iw / ih - w / h) < .05 else \
+            _cover(img, max(w // 16, 2), max(h // 16, 2))
+        bg = cv2.resize(cv2.GaussianBlur(sm, (0, 0), 3), (w, h), interpolation=cv2.INTER_LINEAR)
+        bg = cv2.convertScaleAbs(bg, alpha=.6)
+        k = z
+        nw, nh = min(round(iw * k), w if iw * k >= w else 10 ** 9), min(round(ih * k), 10 ** 9)
+        fg = cv2.resize(img, (round(iw * k), round(ih * k)), interpolation=cv2.INTER_LINEAR) if abs(k - 1) > 1e-3 else img
+        fh, fw = fg.shape[:2]
+        x0, y0 = (fw - min(fw, w)) // 2, (fh - min(fh, h)) // 2
+        fg = fg[y0:y0 + min(fh, h), x0:x0 + min(fw, w)]
+        x1, y1 = (w - fg.shape[1]) // 2, (h - fg.shape[0]) // 2
+        bg[y1:y1 + fg.shape[0], x1:x1 + fg.shape[1]] = fg
+        return bg
+    base = max(w / iw, h / ih)                                   # 1 for video (decoded to size)
+    s = base * z
+    fx, fy = focus_at(c, t)
+    vw, vh = w / s, h / s                                        # visible source window
+    cx = np.clip(fx * iw, vw / 2, iw - vw / 2) if iw > vw else iw / 2
+    cy = np.clip(fy * ih, vh / 2, ih - vh / 2) if ih > vh else ih / 2
+    cx += dx * iw / max(z, 1)
+    cx = float(np.clip(cx, vw / 2, iw - vw / 2)) if iw > vw else iw / 2
+    if not c.roll and abs(s - 1) < 1e-4:
+        x0, y0 = int(round(cx - w / 2)), int(round(cy - h / 2))
+        out = img[y0:y0 + h, x0:x0 + w]
+        if out.shape[:2] == (h, w):
+            return out
+    a = math.radians(c.roll)
+    ca, sa = math.cos(a) * s, math.sin(a) * s
+    m = np.array([[ca, -sa, w / 2 - ca * cx + sa * cy], [sa, ca, h / 2 - sa * cx - ca * cy]], np.float32)
+    return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR if s > .6 else cv2.INTER_AREA, borderMode=cv2.BORDER_REFLECT_101)
+
+
+def _cover(img, w, h):
+    import cv2
+    ih, iw = img.shape[:2]
+    k = max(w / iw, h / ih)
+    r = cv2.resize(img, (max(round(iw * k), w), max(round(ih * k), h)), interpolation=cv2.INTER_AREA)
+    y, x = (r.shape[0] - h) // 2, (r.shape[1] - w) // 2
+    return r[y:y + h, x:x + w]
+
+
+# ------------------------------------------------------------------ transitions
+
+def _zoomed(img, z, blur=0.0):
+    """Scale about the centre; blur > 0 smears outwards like a real zoom."""
+    import cv2
+    h, w = img.shape[:2]
+    def one(k):
+        m = np.array([[k, 0, w / 2 * (1 - k)], [0, k, h / 2 * (1 - k)]], np.float32)
+        return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    if blur < .01:
+        return one(z)
+    acc = np.zeros(img.shape, np.uint16)
+    for k in np.linspace(1, 1 + blur, 5):
+        acc += one(z * k)
+    return (acc // 5).astype(np.uint8)
+
+
+@lru_cache(maxsize=4)
+def _leak(w: int, h: int) -> np.ndarray:
+    """A warm light leak, twice the frame's width, to slide across."""
+    import cv2
+    y, x = np.mgrid[0:90, 0:320].astype(np.float32)
+    a = np.zeros((90, 320, 3), np.float32)
+    for cx, cy, r, bgr in ((120, 20, 46, (40, 120, 255)), (165, 70, 60, (25, 70, 255)), (205, 30, 38, (120, 200, 255)), (150, 45, 26, (200, 235, 255))):
+        a += np.exp(-(((x - cx) / r) ** 2 + ((y - cy) / (r * 1.3)) ** 2))[..., None] * np.array(bgr, np.float32)
+    return cv2.resize(np.clip(a, 0, 255).astype(np.uint8), (2 * w, h), interpolation=cv2.INTER_CUBIC)
+
+
+def transition(a: np.ndarray, b: np.ndarray, p: float, kind: str) -> np.ndarray:
+    """Blend outgoing a into incoming b at progress p in 0..1."""
+    import cv2
+    h, w = a.shape[:2]
+    e = float(ease(p))
+    if kind == "fade":
+        return cv2.addWeighted(a, 1 - e, b, e, 0)
+    if kind == "dip":
+        return cv2.convertScaleAbs(a, alpha=1 - float(ease(p * 2))) if p < .5 else cv2.convertScaleAbs(b, alpha=float(ease(p * 2 - 1)))
+    if kind == "flash":
+        src, k = (a, (p / .5) ** 3) if p < .5 else (b, (1 - (p - .5) / .5) ** 2)
+        return cv2.addWeighted(src, 1 - .85 * k, np.full_like(src, 255), .85 * k, 0)
+    if kind in ("whip", "whip_up", "slide"):
+        vert = kind == "whip_up"
+        n = h if vert else w
+        off = int(round(e * n))
+        out = np.empty_like(a)
+        if vert:
+            out[: h - off], out[h - off:] = a[off:], b[:off]
+        else:
+            out[:, : w - off], out[:, w - off:] = a[:, off:], b[:, :off]
+        if kind != "slide":
+            k = int(30 * p * p * (1 - p) ** 2 * n * .16) | 1        # smear in step with the speed
+            if k > 3:
+                out = cv2.blur(out, (1, k) if vert else (k, 1))
+        return out
+    if kind == "zoom":
+        if p < .5:
+            q = p * 2
+            return _zoomed(a, 1 + .9 * q ** 3, .22 * q ** 2)
+        q = (1 - p) * 2
+        return _zoomed(b, 1 + .55 * q ** 3, .22 * q ** 2)
+    if kind == "leak":
+        m = cv2.addWeighted(a, 1 - e, b, e, 0)
+        x = int((1 - p) * w)
+        glow = cv2.convertScaleAbs(_leak(w, h)[:, x:x + w], alpha=math.sin(math.pi * p))
+        return cv2.subtract(255, cv2.multiply(cv2.subtract(255, m), cv2.subtract(255, glow), scale=1 / 255))   # screen
+    return b if p >= .5 else a
+
+
+# ------------------------------------------------------------------ words
+
+def _font(name: str, size: int):
+    from PIL import ImageFont
+    return ImageFont.truetype(str(ASSETS / name), size)
+
+
+def _has_glyphs(text: str) -> bool:
+    return all(ord(ch) < 0x250 or ch in "–—‘’“”…·•" for ch in text)
+
+
+@lru_cache(maxsize=64)
+def words(text: str, sub: str, font: str, w: int, h: int, small: bool) -> tuple[np.ndarray, np.ndarray, int, int] | None:
+    """Rendered text -> (BGR block, alpha 0..1 block, x, y). Big and centred, or a small caption."""
+    from PIL import Image, ImageDraw, ImageFilter
+    if not text and not sub:
+        return None
+    short = min(w, h)
+    caps = font.startswith("Bebas")
+    size = int(short * (.055 if small else (.17 if caps else .125)))
+    lines = [x for x in (text.upper() if caps else text).split("\n") if x]
+    def face(name, px):
+        if _has_glyphs(text + sub):
+            return _font(name, px)
+        for p in ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+            if Path(p).exists():
+                from PIL import ImageFont
+                return ImageFont.truetype(p, px)
+        return _font(name, px)
+    im = Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(im)
+    def wrap(size):
+        f, out = face(font, size), []
+        for ln in lines:
+            cur = ""
+            for word in ln.split(" "):
+                t = (cur + " " + word).strip()
+                if cur and d.textlength(t, font=f) > w * .84:
+                    out.append(cur)
+                    cur = word
+                else:
+                    cur = t
+            out.append(cur)
+        return f, out
+    f, rows = wrap(size)
+    while (len(rows) > 3 or any(d.textlength(r, font=f) > w * .88 for r in rows)) and size > 14:
+        size = int(size * .9)
+        f, rows = wrap(size)
+    sf = face("Poppins-SemiBold.ttf", max(int(short * .034), 12))
+    lh = int(size * (.98 if caps else 1.16))
+    block = lh * len(rows) + (int(short * .065) if sub else 0)
+    y = h - int(short * .09) - block if small else (h - block) // 2
+    for r in rows:
+        d.text((w / 2, y + lh / 2), r, font=f, fill=255, anchor="mm")
+        y += lh
+    if sub:
+        gap = short * .0075                                       # letter-spaced line under the title
+        up = sub.upper()
+        tw = sum(d.textlength(ch, font=sf) + gap for ch in up) - gap
+        if tw > w * .9:
+            d.text((w / 2, y + short * .04), sub, font=sf, fill=255, anchor="mm")
+        else:
+            x = (w - tw) / 2
+            for ch in up:
+                d.text((x, y + short * .04), ch, font=sf, fill=255, anchor="lm")
+                x += d.textlength(ch, font=sf) + gap
+    box = im.getbbox()
+    if not box:
+        return None
+    m = int(short * .05)
+    x0, y0, x1, y1 = max(box[0] - m, 0), max(box[1] - m, 0), min(box[2] + m, w), min(box[3] + m, h)
+    crop = im.crop((x0, y0, x1, y1))
+    glyph = np.asarray(crop, np.float32) / 255
+    shade = np.asarray(crop.filter(ImageFilter.GaussianBlur(short * .014)), np.float32) / 255
+    alpha = np.clip(glyph + (1 - glyph) * np.clip(shade * 1.1, 0, .5), 0, 1)
+    colour = np.where(alpha > 0, glyph / np.maximum(alpha, 1e-6), 0)[..., None] * 255
+    return np.repeat(colour, 3, 2).astype(np.float32), alpha.astype(np.float32), x0, y0
+
+
+def draw(img: np.ndarray, block, t: float, dur: float) -> np.ndarray:
+    """Composite a text block, easing in and out; t runs 0..dur."""
+    if block is None or not 0 <= t <= dur:
+        return img
+    col, a, x, y = block
+    k = float(ease(min(t / .5, (dur - t) / .4, 1.0)))
+    if k <= .002:
+        return img
+    rise = int((1 - float(ease(min(t / .6, 1)))) * img.shape[0] * .022)
+    y = min(y + rise, img.shape[0] - a.shape[0])
+    out = img.copy()
+    roi = out[y:y + a.shape[0], x:x + a.shape[1]].astype(np.float32)
+    al = (a * k)[..., None]
+    out[y:y + a.shape[0], x:x + a.shape[1]] = (roi * (1 - al) + col * al + .5).astype(np.uint8)
+    return out
+
+
+# ------------------------------------------------------------------ sound
+
+def music_for(p: Project, synth: bool = True) -> S.Music | None:
+    """The project's music, cut to the reel's length (None when off). synth=False: beats only."""
+    m, length = p.music, p.total or p.length
+    if m["mode"] == "none":
+        return None
+    if m["mode"] == "file":
+        return _song(str(Path(m["path"]).expanduser()), m["start"], round(length, 4))
+    return _composed(m["vibe"], round(length, 4), m["seed"]) if synth else S.grid(m["vibe"], length)
+
+
+@lru_cache(maxsize=4)
+def _song(path: str, start: float, length: float) -> S.Music:
+    return S.analyse_song(Path(path), start, length)
+
+
+@lru_cache(maxsize=4)
+def _composed(vibe: str, length: float, seed: int) -> S.Music:
+    return S.compose(vibe, length, seed)
+
+
+def _fade(x: np.ndarray, a: float, b: float) -> np.ndarray:
+    n = len(x)
+    i, o = min(int(a * S.SR), n // 2), min(int(b * S.SR), n // 2)
+    if i:
+        x[:i] *= np.sin(np.linspace(0, np.pi / 2, i))[:, None]
+    if o:
+        x[-o:] *= np.cos(np.linspace(0, np.pi / 2, o))[:, None]
+    return x
+
+
+def mix_audio(p: Project, folder: Path, music: S.Music | None) -> np.ndarray:
+    """Clips' own sound (crossfaded, matched in level) under the music, which ducks for voices."""
+    n = int(round(p.total * S.SR))
+    bed, duck = np.zeros((n, 2), np.float32), np.ones(n, np.float32)
+    at = 0.0
+    for i, c in enumerate(p.cuts):
+        t0, at = at, at + c.dur
+        path = folder / c.source
+        if c.kind != "video" or c.volume <= 0 or not info_of(path)["audio"]:
+            continue
+        pre = c.tdur / 2 if i else 0.0
+        post = p.cuts[i + 1].tdur / 2 if i + 1 < len(p.cuts) else 0.0
+        steady = c.ramp == "none" and abs(c.speed - 1) < .01
+        src0 = float(source_times(c, np.array([-pre]))[0])
+        want = c.dur + pre + post
+        if steady:
+            x = S.load_audio(path, max(src0, 0), want)
+        else:                                                     # resample along the ramp: pitch rides the speed
+            t = np.arange(int(want * S.SR)) / S.SR - pre
+            st = source_times(c, t)
+            raw = S.load_audio(path, max(float(st[0]), 0), float(st[-1] - st[0]) + .1)
+            pos = (st - max(float(st[0]), 0)) * S.SR
+            x = np.stack([np.interp(pos, np.arange(len(raw)), raw[:, k]) for k in (0, 1)], 1).astype(np.float32) if len(raw) else raw
+        if len(x) < 100:
+            continue
+        rms = float(np.sqrt((x ** 2).mean()))
+        if rms > 1e-5:                                            # even out clips, without raising silence to a roar
+            x = x * min(.11 / rms, 4.0)
+        x = np.tanh(_fade(x, max(2 * pre, .04), max(2 * post, .04)) * c.volume)
+        a = int((t0 - pre) * S.SR)
+        x = x[max(-a, 0):]
+        a = max(a, 0)
+        k = min(len(x), n - a)
+        bed[a:a + k] += x[:k]
+        if c.volume > 1.2 and music is not None:                  # the director marks laughter and voices this way
+            duck[a:a + k] = np.minimum(duck[a:a + k], .42)
+    if music is None:
+        out = bed * .9
+    else:
+        from scipy.ndimage import uniform_filter1d
+        g = uniform_filter1d(duck, int(.35 * S.SR), mode="nearest")[:, None]
+        mus = np.zeros((n, 2), np.float32)
+        mus[: min(n, len(music.audio))] = music.audio[:n]
+        out = mus * g * p.music["volume"] * .85 + bed * p.clip_audio
+    at = 0.0
+    for i, c in enumerate(p.cuts):
+        if i and c.transition in ("whip", "whip_up", "zoom") and c.tdur > .1:
+            x = S.whoosh(.55, i)
+            a = max(int((at - .3) * S.SR), 0)
+            k = min(len(x), n - a)
+            out[a:a + k] += x[:k, None] * .30
+        at += c.dur
+    if p.ending:
+        _fade(out, 0.02, min(1.2, p.total / 5))
+    peak = float(np.abs(out).max()) if n else 0
+    if peak > .95:
+        out = np.tanh(out / .95 * 1.0) * .95
+    return out
+
+
+# ------------------------------------------------------------------ render
+
+@lru_cache(maxsize=1)
+def _encoders() -> str:
+    return subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+
+
+def _encoder(w: int, h: int, draft: bool) -> list[str]:
+    px = w * h / (1920 * 1080)
+    if "h264_videotoolbox" in _encoders():
+        return ["-c:v", "h264_videotoolbox", "-b:v", f"{max(18 * px ** .8, 2.5):.1f}M", "-allow_sw", "1", "-profile:v", "high"]
+    return ["-c:v", "libx264", "-preset", "ultrafast" if draft else "veryfast", "-crf", "23" if draft else "18"]
+
+
+def frame_plan(p: Project) -> tuple[list[int], int]:
+    """Frame number where each cut starts, and the total."""
+    edges = np.round(np.concatenate([[0], np.cumsum([c.dur for c in p.cuts])]) * FPS).astype(int)
+    return [int(x) for x in edges[:-1]], int(edges[-1])
+
+
+def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft: bool = False, cache: FrameCache | None = None,
+                   cancel: threading.Event | None = None, workers: int = 6) -> Path:
+    """Render to out (mp4). progress(share 0..1, message). Raises Cancelled when cancel is set."""
+    folder = Path(p.folder).expanduser()
+    if not p.cuts:
+        raise ValueError("this edit has no cuts")
+    for c in p.cuts:
+        if not (folder / c.source).is_file():
+            raise FileNotFoundError(f"{c.source} is no longer in {folder}")
+    progress = progress or (lambda share, msg: None)
+    w, h = p.size(res)
+    starts, total = frame_plan(p)
+    font = STYLES[p.style]["font"]
+    title = words(p.title, p.subtitle, font, w, h, False) if p.title or p.subtitle else None
+    title_s = min(TITLE_S, total / FPS)
+    with tempfile.TemporaryDirectory(prefix="butterfly_") as td, ThreadPoolExecutor(workers) as pool, ThreadPoolExecutor(1) as side:
+        tmp = Path(td)
+        sound = side.submit(_sound, p, folder, tmp / "sound.wav")
+        luts = {t: write_lut(tmp / f"{t}.cube", t) for t in HDR_TRANSFERS
+                if any(c.kind == "video" and info_of(folder / c.source)["colour"]["transfer"] == t for c in p.cuts)}
+        half = [int(round(c.tdur * FPS / 2)) if i and c.transition != "cut" else 0 for i, c in enumerate(p.cuts)]
+        ends = starts[1:] + [total]
+        for i in range(1, len(half)):                              # a transition never reaches past its neighbours' middles
+            half[i] = min(half[i], (ends[i] - starts[i]) // 2, (ends[i - 1] - starts[i - 1]) // 2)
+        kicks = np.zeros(total)
+        if p.punch > 0 and p.music["mode"] != "none":
+            m = music_for(p, synth=False)
+            for k, b in enumerate(m.beats):
+                if m.energy(b) >= .8 and (k - m.downbeat) % 2 == 0:
+                    f = int(round(b * FPS))
+                    tail = np.exp(-np.arange(12) / 3.2)
+                    kicks[f:f + 12] = np.maximum(kicks[f:f + 12], p.punch * tail[: max(total - f, 0)])
+        silent = tmp / "video.mp4"
+        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-",
+               "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"] + _encoder(w, h, draft) + ENCODER_TAGS + [str(silent)]
+        errf = open(tmp / "enc.log", "w+b")
+        enc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errf)
+        live: dict[int, tuple[Frames, queue.Queue, threading.Event]] = {}
+        todo = iter(range(len(p.cuts)))
+
+        def feed(fr: Frames, q: queue.Queue, stop: threading.Event):
+            try:
+                for k in range(fr.count):
+                    item = fr.get(k)
+                    while not stop.is_set():
+                        try:
+                            q.put(item, timeout=.2)
+                            break
+                        except queue.Full:
+                            pass
+                    if stop.is_set():
+                        break
+            except Exception as e:                                 # noqa: BLE001 - handed to the consumer
+                q.put(e)
+            finally:
+                fr.close()
+
+        def open_cut(i):
+            a = starts[i] - half[i]
+            b = ends[i] + (half[i + 1] if i + 1 < len(half) else 0)
+            c = p.cuts[i]
+            fr = Frames(c, folder / c.source, p, a - starts[i], b - starts[i], w, h, tmp, luts, cache)
+            q, stop = queue.Queue(maxsize=8), threading.Event()
+            threading.Thread(target=feed, args=(fr, q, stop), daemon=True).start()
+            live[i] = (fr, q, stop)
+
+        def pull(i):
+            x = live[i][1].get(timeout=120)
+            if isinstance(x, Exception):
+                raise x
+            return x
+
+        caps = [words(c.text, "", font, w, h, True) if c.text else None for c in p.cuts]
+        fade_n = int(min(1.0, total / FPS / 6) * FPS) if p.ending else 0
+
+        def compose(n, i, img, other, prog):
+            c = p.cuts[i]
+            t = (n - starts[i]) / FPS
+            x = layer(img, c, live_mode[i], t, kicks[n], w, h)
+            if other is not None:
+                j = i - 1
+                y = layer(other, p.cuts[j], live_mode[j], (n - starts[j]) / FPS, kicks[n], w, h)
+                x = transition(y, x, prog, c.transition)
+            for j in ((i - 1, i) if other is not None else (i,)):
+                if caps[j] is not None:
+                    d = p.cuts[j].dur
+                    x = draw(x, caps[j], (n - starts[j]) / FPS, min(d, 4.0))
+            x = draw(x, title, n / FPS - .15, title_s)
+            if fade_n and n >= total - fade_n:
+                import cv2
+                x = cv2.convertScaleAbs(x, alpha=float((total - 1 - n) / fade_n))
+            return np.ascontiguousarray(x).tobytes()
+
+        live_mode: dict[int, str] = {}
+        pending: list = []
+        try:
+            nxt = next(todo, None)
+            i = 0
+            for n in range(total):
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled
+                while nxt is not None and (len(live) < 3 or starts[nxt] - half[nxt] <= n):    # keep two cuts warming up
+                    open_cut(nxt)
+                    live_mode[nxt] = live[nxt][0].mode
+                    nxt = next(todo, None)
+                while i + 1 < len(p.cuts) and n >= starts[i + 1] - half[i + 1]:
+                    i += 1
+                a, b = starts[i] - half[i], starts[i] + half[i]
+                other = pull(i - 1) if i and n < b else None
+                prog = (n - a + .5) / max(b - a, 1)
+                for j in [j for j in live if j < i and not (j == i - 1 and n < b)]:
+                    live.pop(j)[2].set()
+                pending.append(pool.submit(compose, n, i, pull(i), other, prog))
+                if len(pending) > 2 * workers:
+                    enc.stdin.write(pending.pop(0).result())
+                if n % 15 == 0:
+                    progress(.97 * n / total, f"Cut {i + 1} of {len(p.cuts)}")
+            for f in pending:
+                enc.stdin.write(f.result())
+            enc.stdin.close()
+            if enc.wait():
+                raise BrokenPipeError
+        except BrokenPipeError:
+            errf.seek(0)
+            raise RuntimeError(f"encoding failed: {errf.read().decode(errors='replace')[-800:]}") from None
+        finally:
+            for _, _, stop in live.values():
+                stop.set()
+            if enc.poll() is None:
+                enc.kill()
+                enc.wait()
+            errf.close()
+        progress(.98, "Mixing sound")
+        wav = sound.result()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        part = out.with_name(out.stem + ".part" + out.suffix)
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(silent), "-i", str(wav), "-map", "0:v", "-map", "1:a",
+                            "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(part)], capture_output=True, text=True)
+        if r.returncode:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f"joining sound and picture failed: {r.stderr[-800:]}")
+        part.replace(out)
+    progress(1.0, "Done")
+    return out
+
+
+def _sound(p: Project, folder: Path, path: Path) -> Path:
+    from scipy.io import wavfile
+    wavfile.write(path, S.SR, mix_audio(p, folder, music_for(p)))
+    return path

@@ -22,6 +22,11 @@ class PeopleDetector:
         print("  faces and people: Apple Vision", file=sys.stderr)
 
     def _one(self, rgb: np.ndarray) -> tuple[float, int]:
+        faces, humans = self.boxes(rgb)
+        return max((w * h for _, _, w, h in faces), default=0.0), max(len(faces), len(humans))
+
+    def boxes(self, rgb: np.ndarray) -> tuple[list, list]:
+        """-> (faces, bodies), each [(centre x, centre y, width, height)] in 0..1 from the top left."""
         from PIL import Image
 
         buf = io.BytesIO()
@@ -32,9 +37,12 @@ class PeopleDetector:
         faces, humans = V.VNDetectFaceRectanglesRequest.alloc().init(), V.VNDetectHumanRectanglesRequest.alloc().init()
         ok, _ = handler.performRequests_error_([faces, humans], None)
         if not ok:
-            return 0.0, 0
-        areas = [r.boundingBox().size.width * r.boundingBox().size.height for r in (faces.results() or [])]
-        return float(max(areas, default=0.0)), max(len(areas), len(humans.results() or []))
+            return [], []
+        def box(r):
+            b = r.boundingBox()
+            return (float(b.origin.x + b.size.width / 2), float(1 - b.origin.y - b.size.height / 2),
+                    float(b.size.width), float(b.size.height))
+        return [box(r) for r in faces.results() or []], [box(r) for r in humans.results() or []]
 
     def detect(self, frames: np.ndarray) -> dict:
         """frames uint8 [B, H, W, 3] -> {'face_area': [B], 'n_people': [B]}."""

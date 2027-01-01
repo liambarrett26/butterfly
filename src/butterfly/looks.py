@@ -1,0 +1,126 @@
+"""Colour: automatic correction per cut, then a look for the whole reel, baked into one 3D LUT.
+
+Everything here maps one RGB value to another, so a cut's entire grade runs inside ffmpeg's
+`lut3d` while it decodes. Automatic correction is deliberately gentle, except underwater, where
+water has swallowed the reds and the picture needs them rebuilt.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+LUMA = np.array([0.2126, 0.7152, 0.0722])
+
+
+def measure(frames: np.ndarray, underwater: float | None = None) -> dict:
+    """Colour statistics of a cut -> its correction. frames: uint8 RGB [N, H, W, 3] (small is fine).
+
+    underwater: 0..1 from CLIP when available. Without it, the test is whether even the brightest
+    reds are missing: above water something (skin, cloud, glare) always reflects red.
+    """
+    x = frames.reshape(-1, 3).astype(np.float32) / 255
+    if len(x) > 60000:
+        x = x[:: len(x) // 60000]
+    y = x @ LUMA
+    mean = x.mean(0)
+    hi = np.percentile(x, 97, axis=0)
+    missing = float(np.clip((.80 - hi[0] / max(hi[1:].max(), 1e-3)) / .25, 0, 1))
+    water = missing if underwater is None else float(np.clip((underwater - .4) / .3, 0, 1)) * (.35 + .65 * missing)
+    mid = (y > .15) & (y < .9) & (np.ptp(x, axis=1) < .25)      # near-greys carry the colour cast
+    ref = x[mid].mean(0) if mid.sum() > .03 * len(x) else mean
+    wb = np.clip((ref.mean() / np.maximum(ref, .02)) ** .35, .93, 1.07)
+    lo, top, med = (float(np.percentile(y, p)) for p in (1, 99, 50))
+    return {"mean": [round(float(v), 4) for v in mean], "wb": [round(float(v), 4) for v in wb],
+            "lo": round(lo, 4), "hi": round(top, 4), "med": round(med, 4), "water": round(water, 3)}
+
+
+def _restore_red(x: np.ndarray, g: dict) -> np.ndarray:
+    """Underwater: refill red (and a little blue) from green, then balance and stretch contrast."""
+    m = np.array(g["mean"])
+    a = g["water"]
+    out = x.copy()
+    gain = np.clip(m[1] - m[0], 0, .5)
+    out[..., 0] = x[..., 0] + a * 1.0 * gain * (1 - x[..., 0]) * x[..., 1] / max(m[1], .05)
+    if m[2] < m[1]:                                              # green water also eats blue
+        out[..., 2] = x[..., 2] + a * .7 * (m[1] - m[2]) * (1 - x[..., 2]) * x[..., 1] / max(m[1], .05)
+    return np.clip(out, 0, 1)
+
+
+def correct(x: np.ndarray, g: dict) -> np.ndarray:
+    """Apply a measured correction to RGB in 0..1."""
+    if not g:
+        return x
+    w = g.get("water", 0.0)
+    if w > .02:
+        x = _restore_red(x, g)
+    else:
+        x = x * np.array(g["wb"])
+    lo, hi = g["lo"], g["hi"]
+    # stretch towards full range, never by much above water; much more underwater, where haze flattens everything
+    k_lo, k_hi = .5 + .4 * w, .45 + .45 * w
+    a, b = lo * k_lo, hi + (1 - hi) * (1 - k_hi)
+    max_gain = 1.18 + .9 * w
+    if b - a < 1 / max_gain:
+        mid = (a + b) / 2
+        a, b = mid - .5 / max_gain, mid + .5 / max_gain
+        a = max(a, 0.0)
+    x = np.clip((x - a) / (b - a), 0, 1)
+    med = np.clip((g["med"] - a) / (b - a), .05, .95)
+    target = np.clip(med, .36, .60)                             # lift gloom, tame glare, leave the rest
+    gamma = np.clip(np.log(target) / np.log(med), .72, 1.3)
+    return x ** gamma
+
+
+def _sat(x, k):
+    y = (x @ LUMA)[..., None]
+    return y + (x - y) * k
+
+
+def _vibrance(x, k):
+    """More saturation where there's little, so skies and water lift without neon skin."""
+    s = np.ptp(x, axis=-1)[..., None]
+    y = (x @ LUMA)[..., None]
+    return y + (x - y) * (1 + k * (1 - s))
+
+
+def _curve(x, k):
+    """S-curve contrast around mid grey; k 0..1."""
+    return x + k * (x - .5) * x * (1 - x) * 4 * .9
+
+
+def _tone(x, shadows, highlights):
+    y = (x @ LUMA)[..., None]
+    return x + np.array(shadows) * (1 - y) ** 2 + np.array(highlights) * y ** 2 * (1 - y * .5)
+
+
+def style(x: np.ndarray, look: str) -> np.ndarray:
+    if look == "sunny":
+        x = _tone(_vibrance(_curve(x, .28), .28), (.004, .0, .0), (.045, .018, -.035))
+    elif look == "cinematic":
+        x = _tone(_sat(_curve(x, .55), .88), (-.03, .008, .04), (.055, .015, -.05))
+        x = .018 + x * .965
+    elif look == "vivid":
+        x = _vibrance(_curve(x, .5), .45)
+    elif look == "film":
+        x = _tone(_sat(_curve(x, .2), .84), (.015, .018, .04), (.05, .022, -.035))
+        x = .05 + x * .91
+    elif look == "mono":
+        y = (_curve(x, .6) @ np.array([.35, .5, .15]))[..., None]
+        x = np.repeat(y, 3, axis=-1) * np.array([1.0, .985, .96])
+    return np.clip(x, 0, 1)
+
+
+def grade(x: np.ndarray, g: dict, look: str, amount: float) -> np.ndarray:
+    x = np.clip(np.asarray(x, float), 0, 1)
+    x = correct(x, g)
+    return np.clip(x + (style(x, look) - x) * amount, 0, 1)
+
+
+def write_cube(path: Path, g: dict, look: str, amount: float, size: int = 33) -> Path:
+    n = np.linspace(0, 1, size)
+    b, gr, r = np.meshgrid(n, n, n, indexing="ij")
+    out = grade(np.stack([r, gr, b], -1).reshape(-1, 3), g, look, amount)
+    path.write_text(f"LUT_3D_SIZE {size}\n" + "\n".join("%.5f %.5f %.5f" % tuple(v) for v in out) + "\n")
+    return path

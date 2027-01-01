@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "butterfly"
 dynamic = ["version"]
-description = "Local highlight reels from GoPro footage"
+description = "Local highlight reels from your holiday footage"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -31,6 +31,7 @@ all = ["butterfly[vision,music,photos,audio,people]"]
 
 [project.scripts]
 butterfly = "butterfly.cli:main"
+butterfly-app = "butterfly.app:main"
 butterfly-eval = "butterfly.evaluate:main"
 butterfly-review = "butterfly.review:main"
 butterfly-train = "butterfly.ranker:main"
@@ -40,3 +41,6 @@ version = { attr = "butterfly.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+butterfly = ["assets/*", "web/*"]

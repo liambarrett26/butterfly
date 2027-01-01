@@ -1,0 +1,476 @@
+"""The director: turns scored footage into an edit with a shape.
+
+1. The music gives a grid of cut lengths: long in quiet sections, short when it's loud.
+2. The best, most varied moments are picked for those slots (select_moments).
+3. They're ordered like a story: a striking opener, then time order, then a closing shot.
+4. Each cut is fitted to its slot, graded, levelled, framed, and joined to the next one in a way
+   that suits the style and the music.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from pathlib import Path
+
+import numpy as np
+
+from . import config as C
+from . import soundtrack as S
+from .analyse import Clip
+from .colour import HDR_TRANSFERS, photo_to_srgb, to_reel, write_lut
+from .engine import info_of, placement, source_span
+from .looks import measure
+from .project import STYLES, Cut, Project
+from .score import why
+from .select_moments import candidates, moment, photo_candidate, select, shots
+
+TDUR = {"cut": 0.0, "fade": .55, "dip": .9, "flash": .4, "whip": .4, "whip_up": .4, "zoom": .45, "slide": .45, "leak": .8}
+CONTRACTS = {"opening": .9, "min_cut": .75}
+
+
+# ------------------------------------------------------------------ slots
+
+def plan_slots(music: S.Music | None, length: float, pace: float) -> list[dict]:
+    """Cut slots covering the reel: {'start', 'dur', 'section', 'energy', 'first'} on beats."""
+    if music is None:
+        n = max(1, round(length / (2.4 * pace)))
+        return [{"start": i * length / n, "dur": length / n, "section": "main", "energy": .6, "first": i == 0} for i in range(n)]
+    beats = [b for b in music.beats if b < length - 1e-3] + [length]
+    if beats[0] > .05:
+        beats = [0.0] + beats
+    period = float(np.median(np.diff(beats[:-1]))) if len(beats) > 3 else length
+    slots = []
+    for s in music.sections:
+        idx = [i for i, b in enumerate(beats[:-1]) if s["start"] - .02 <= b < s["end"] - .02]
+        if not idx:
+            continue
+        target = (3.4 - 2.0 * s["energy"]) * pace                 # 2.8 s when quiet, 1.4 s when loud
+        k = min((2, 4, 8), key=lambda k: abs(math.log(k * period / target)))
+        i, j, m = idx[0], 0, idx[-1] + 1
+        while i < m:
+            step = k
+            if s["energy"] >= .8 and k >= 4 and k / 2 * period >= CONTRACTS["min_cut"] and j % 5 in (2, 3):
+                step = k // 2                                     # long, long, short-short, long
+            if s["energy"] >= .8 and k == 2 and j % 5 == 0:
+                step = 4                                          # let something breathe between fast cuts
+            if not slots:
+                step = max(step, math.ceil(2.1 / period))         # the opener carries the title
+            e = min(i + step, m)
+            if m - e < max(k // 2, 1):
+                e = m
+            slots.append({"start": beats[i], "dur": beats[e] - beats[i], "section": s["name"], "energy": s["energy"], "first": j == 0})
+            i, j = e, j + 1
+    if slots and slots[0]["start"] > 0:
+        slots[0]["dur"] += slots[0]["start"]
+        slots[0]["start"] = 0.0
+    while len(slots) > 1 and slots[-1]["dur"] < 1.2:
+        last = slots.pop()
+        slots[-1]["dur"] += last["dur"]
+    return slots
+
+
+# ------------------------------------------------------------------ looking at frames
+
+def sample(path: Path, times: list[float], width: int = 192) -> np.ndarray:
+    """A few small frames as uint8 RGB [N, H, W, 3], in reel colours (HDR converted)."""
+    import tempfile
+    i = info_of(path)
+    w, h = width, max(2, round(width * i["h"] / i["w"] / 2) * 2)
+    out = []
+    with tempfile.TemporaryDirectory() as td:
+        tr = i["colour"]["transfer"]
+        luts = {tr: write_lut(Path(td) / "hdr.cube", tr)} if tr in HDR_TRANSFERS else {}
+        vf = f"{to_reel(i['colour'], w, h, luts)},scale={w}:{h}:in_color_matrix=bt709:in_range=tv,format=rgb24"
+        for t in times:
+            r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(min(t, i['dur'] - .1), 0):.3f}", "-i", str(path), "-frames:v", "1",
+                                "-vf", vf, "-f", "rawvideo", "-"], capture_output=True)
+            if len(r.stdout) == w * h * 3:
+                out.append(np.frombuffer(r.stdout, np.uint8).reshape(h, w, 3))
+    return np.stack(out) if out else np.zeros((0, h, w, 3), np.uint8)
+
+
+def photo_sample(path: Path, width: int = 384) -> np.ndarray:
+    from .photos import open_photo
+    im = photo_to_srgb(open_photo(path)[0])
+    im.thumbnail((width, width))
+    return np.asarray(im)[None]
+
+
+def salient(rgb: np.ndarray) -> tuple[float, float]:
+    """Where the eye goes without a person detector: detail and colour that stand out, near the middle."""
+    import cv2
+    f = cv2.resize(rgb, (96, max(2, round(96 * rgb.shape[0] / rgb.shape[1]))), interpolation=cv2.INTER_AREA).astype(np.float32)
+    lab = cv2.cvtColor(f / 255, cv2.COLOR_RGB2LAB)
+    diff = np.linalg.norm(cv2.GaussianBlur(lab, (0, 0), 2) - lab.mean((0, 1)), axis=2)
+    g = cv2.cvtColor(f, cv2.COLOR_RGB2GRAY)
+    edge = cv2.GaussianBlur(np.abs(g - cv2.GaussianBlur(g, (0, 0), 3)), (0, 0), 3)
+    h, w = g.shape
+    y, x = np.mgrid[0:h, 0:w]
+    centre = np.exp(-(((x / w - .5) / .38) ** 2 + ((y / h - .5) / .45) ** 2) / 2)
+    s = (diff / (diff.max() + 1e-6) + edge / (edge.max() + 1e-6)) * centre
+    s = np.clip(s - np.percentile(s, 70), 0, None) ** 2 + 1e-9
+    return float((s * x).sum() / s.sum() / w), float((s * y).sum() / s.sum() / h)
+
+
+def subject(rgb: np.ndarray, people=None) -> tuple[float, float]:
+    """Centre of interest in 0..1: faces first, then bodies, then whatever stands out."""
+    if people is not None:
+        faces, bodies = people.boxes(rgb)
+        big = max((b[2] * b[3] for b in faces), default=0)
+        faces = [b for b in faces if b[2] * b[3] > .25 * big]       # ignore passers-by behind a selfie
+        for group in (faces, bodies):
+            if group:
+                a = np.array(group)
+                wt = a[:, 2] * a[:, 3]
+                return float((a[:, 0] * wt).sum() / wt.sum()), float((a[:, 1] * wt).sum() / wt.sum())
+    return salient(rgb)
+
+
+def smooth_path(pts: list, dur: float) -> list:
+    """Subject samples -> a camera path that holds still, or glides once if the subject really moves."""
+    if len(pts) < 2:
+        return [[0.0, *map(float, pts[0][1:])]] if pts else []
+    a = np.array(pts, float)
+    med = np.median(a[:, 1:], axis=0)
+    k = max(len(a) // 3, 1)
+    p0, p1 = np.median(a[:k, 1:], axis=0), np.median(a[-k:, 1:], axis=0)
+    if np.abs(p1 - p0)[0] < .10:
+        return [[0.0, round(float(med[0]), 3), round(float(med[1]), 3)]]
+    step = np.clip(p1 - p0, -.16 * dur, .16 * dur)                 # a calm pan at most
+    mid = (p0 + p1) / 2
+    return [[0.0, *np.round(mid - step / 2, 3).tolist()], [round(dur, 2), *np.round(mid + step / 2, 3).tolist()]]
+
+
+# ------------------------------------------------------------------ finishing one cut
+
+def level(c: Clip, start: float, span: float) -> tuple[float, int]:
+    """(roll to apply in degrees, quarter turns) from the gravity vector, when the camera has one."""
+    if "grav_x" not in c.feats:
+        return 0.0, 0
+    lo, hi = int(start / C.DT), max(int((start + span) / C.DT), int(start / C.DT) + 1)
+    gx, gy = c.feats["grav_x"][lo:hi], c.feats["grav_y"][lo:hi]
+    if not len(gx) or math.hypot(float(gx.mean()), float(gy.mean())) < .6:
+        return 0.0, 0                                               # pointing up or down, or spinning: no horizon
+    ang = np.degrees(np.arctan2(gx, gy))
+    a = math.degrees(math.atan2(float(gx.mean()), float(gy.mean())))
+    turn = 2 if abs(a) > 150 else 0
+    a = (a + 180) % 360 - 180 if not turn else (a % 360) - 180
+    spread = float(np.ptp(np.unwrap(np.radians(ang)))) * 57.3
+    if abs(a) < C.LEVEL_MIN_DEG or abs(a) > C.LEVEL_MAX_DEG or spread > 20:
+        return 0.0, turn
+    return round(C.LEVEL_SIGN * a, 2), turn
+
+
+def sound_level(c: Clip, start: float, span: float) -> float:
+    """Clip sound: up for laughter, cheering and voices on camera; down for wind."""
+    lo, hi = int(start / C.DT), max(int((start + span) / C.DT), int(start / C.DT) + 1)
+    top = lambda k: float(np.percentile(c.feats[k][lo:hi], 80)) if k in c.feats and len(c.feats[k][lo:hi]) else 0.0
+    if max(top("ev_laughter"), top("ev_cheering")) > .3 or (top("ev_speech") > .6 and top("face_area") > C.FACE_LO):
+        return 1.6
+    if top("ev_wind") > .5:
+        return .25
+    return 1.0
+
+
+def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
+    """Measure what the cut needs: colour, level, framing and sound. Safe to call again after an edit."""
+    path = Path(p.folder) / cut.source
+    if cut.kind == "photo":
+        frames = photo_sample(path)
+        cut.focus = [[0.0, *subject(frames[0], people)]] if len(frames) else []
+        cut.grade = measure(frames)
+        return cut
+    i, span = info_of(path), source_span(cut)
+    w, h = p.size(1080)
+    mode, dw, dh = placement(cut, i["w"], i["h"], w, h)
+    crops = mode == "fill" and (dw > w * 1.03 or dh > h * 1.03)
+    n = min(max(4, int(cut.dur * 2)), 8) if crops else 3
+    at = [(k + .5) / n for k in range(n)]
+    frames = sample(path, [cut.start + a * span for a in at], 320 if crops else 160)
+    if not len(frames):
+        return cut
+    under = None
+    if clip is not None and "underwater" in clip.feats:
+        lo, hi = int(cut.start / C.DT), max(int((cut.start + span) / C.DT), int(cut.start / C.DT) + 1)
+        under = float(clip.feats["underwater"][lo:hi].mean())
+    cut.grade = measure(frames, under)
+    if clip is not None:
+        cut.roll, cut.turn = level(clip, cut.start, span)
+        if under is not None and under > .6:
+            cut.roll = 0.0                                          # no horizon down there
+        cut.volume = sound_level(clip, cut.start, span)
+    if cut.turn == 2:
+        frames = frames[:, ::-1, ::-1]
+    if crops:
+        cut.focus = smooth_path([[a * cut.dur, *subject(np.ascontiguousarray(f), people)] for a, f in zip(at, frames)], cut.dur)
+    return cut
+
+
+# ------------------------------------------------------------------ the whole edit
+
+def _fit_window(clip: Clip, centre: float, span: float, taken: list[tuple[float, float]], reach: float = 2.5) -> float | None:
+    """Best start for `span` seconds of a clip near `centre`: high score, no bad moment, inside one shot."""
+    if span > clip.duration - .1:
+        return None
+    lo_t, hi_t = 0.0, clip.duration
+    for a, b in shots(clip) or []:
+        if a <= centre < b and b - a >= span:
+            lo_t, hi_t = a, b
+    first, last = max(lo_t, centre - span / 2 - reach), min(hi_t - span, centre - span / 2 + reach)
+    best, best_s = -1.0, None
+    for s in np.arange(max(first, 0), max(last, first) + 1e-6, C.DT):
+        if s + span > clip.duration + 1e-6 or any(s < e and s + span > b for b, e in taken):
+            continue
+        lo, hi = int(round(s / C.DT)), max(int(round((s + span) / C.DT)), int(round(s / C.DT)) + 1)
+        q = float(np.percentile(clip.q[lo:hi], 5))
+        if q < C.GATES["window_min_q"]:
+            continue
+        v = float(clip.score[lo:hi].mean()) * (.6 + .4 * q)
+        if v > best:
+            best, best_s = v, float(s)
+    return best_s
+
+
+def _spare(clips: list[Clip], near, span: float, taken: dict, k: int, n: int):
+    """(clip, start, pick) for an unused moment, preferring good ones shot around the same time."""
+    pool = [x for c in clips if c.kind == "video" for x in candidates(c, span) if x.dur >= span - .01]
+    pool = [x for x in pool if not any(x.start < e and x.start + span > b for b, e in taken.get(x.clip.path.name, []))]
+    if not pool or k == 0:
+        return None, None, None
+    gap = lambda x: abs((moment(x) - moment(near)).total_seconds())
+    far = max(gap(x) for x in pool) or 1
+    top = max(x.score for x in pool) or 1
+    best = max(pool, key=lambda x: x.score / top - .6 * gap(x) / far)
+    return best.clip, best.start, best
+
+
+def _quality(p, key: str) -> float:
+    """Mean unweighted interest part over a pick."""
+    c = p.clip
+    if key not in c.raw:
+        return 0.0
+    if c.kind == "photo":
+        return float(c.raw[key][0])
+    lo = int(p.start / C.DT)
+    return float(c.raw[key][lo:max(int((p.start + p.src_dur) / C.DT), lo + 1)].mean())
+
+
+def order(picks: list) -> list:
+    """Time order, except a striking opener and, among the last shots, a beautiful one to end on."""
+    picks = sorted(picks, key=lambda p: (moment(p), p.clip.path.name))
+    if len(picks) < 5:
+        return picks
+    top = max(p.score for p in picks) or 1
+    look = lambda p: p.score / top + .55 * _quality(p, "aesthetic") + .35 * _quality(p, "colour") + .2 * _quality(p, "semantic")
+    videos = [p for p in picks if p.clip.kind == "video"] or picks
+    opener = max(videos, key=look)
+    rest = [p for p in picks if p is not opener]
+    tail = rest[-max(3, len(rest) // 4):]
+    close = max(tail, key=lambda p: look(p) - .5 * _quality(p, "action"))
+    return [opener] + [p for p in rest if p is not close] + [close]
+
+
+GENERIC = re.compile(r"^(gopro|dcim|\d{3}gopro|videos?|movies|clips?|footage|downloads?|photos?|camera|media|tmp|temp|test.*|.*test|untitled.*|new folder.*|\d+)$", re.I)
+
+
+def name_for(folder: Path, clips: list[Clip]) -> tuple[str, str]:
+    """A title and a date line: the folder's name if it says something, else the month."""
+    when = sorted(c.created for c in clips)
+    a, b = when[0], when[-1]
+    if a.date() == b.date():
+        span = f"{a.day} {a:%B %Y}"
+    elif (a.year, a.month) == (b.year, b.month):
+        span = f"{a.day}–{b.day} {a:%B %Y}"
+    elif a.year == b.year:
+        span = f"{a:%B} – {b:%B %Y}"
+    else:
+        span = f"{a:%Y} – {b:%Y}"
+    name = re.sub(r"[_\-]+", " ", folder.name).strip()
+    if GENERIC.match(name) or not re.search(r"[^\W\d_]{3}", name):
+        return f"{a:%B %Y}", span if a.date() != b.date() else f"{a:%A} {a.day} {a:%B}"
+    return (name.title() if name == name.lower() else name)[:48], span
+
+
+def auto_style(clips: list[Clip]) -> str:
+    """Match the style to the footage: fast and busy, mostly people, or scenery."""
+    vids = [c for c in clips if c.kind == "video" and c.q is not None]
+    if not vids:
+        return "chill"
+    good = lambda k: np.concatenate([c.feats[k][c.q > .3] for c in vids if k in c.feats] or [np.zeros(1)])
+    speed, people = good("speed"), good("n_people")
+    if speed.size > 1 and np.percentile(speed, 60) > 5:
+        return "action"
+    motion = good("camera_shake")
+    if motion.size > 1 and np.median(motion) > .08:
+        return "action"
+    return "sunny" if people.size > 1 and (people > 0).mean() > .15 else "cinematic" if len(vids) >= 4 else "sunny"
+
+
+def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = "auto", aspect: str = "16:9", music: dict | None = None,
+         photos: str = "auto", title: str | None = None, diversity: float = C.DIVERSITY, slowmo: bool = True, keep: Project | None = None,
+         people=None, seed: int = 0, progress=None) -> Project:
+    """Scored clips -> a finished edit. keep: an earlier edit whose locked cuts must stay."""
+    progress = progress or (lambda share, msg: None)
+    style = auto_style(clips) if style == "auto" else style
+    st = STYLES[style]
+    rng = np.random.default_rng([seed, 7])
+    p = Project(str(folder), style=style, look=st["look"], aspect=aspect, length=length, punch=st["punch"])
+    p.music.update({"vibe": st["vibe"], "seed": seed})
+    p.music.update(music or {})
+    p.title, p.subtitle = name_for(folder, clips)
+    if title is not None:
+        p.title, p.subtitle = title, p.subtitle if title else ""
+
+    def grid(length):
+        m = p.music
+        if m["mode"] == "none":
+            return None
+        return S.grid(m["vibe"], length) if m["mode"] == "original" else S.analyse_song(Path(m["path"]).expanduser(), m["start"], length)
+
+    progress(.05, "Listening to the music")
+    pace, tries = st["pace"], 0
+    while True:                                                    # match the number of cuts to the good footage there is
+        mus = grid(length)
+        slots = plan_slots(mus, length, pace)
+        picks = select(clips, [s["dur"] for s in slots], diversity, photos, False)
+        if len(picks) >= len(slots) or tries >= 7:
+            break
+        if tries < 2:
+            pace *= 1.35
+        else:
+            length = max(length * max(len(picks), 1) / len(slots), 4.0)
+        tries += 1
+    if not picks:
+        return p
+    if len(picks) < len(slots):
+        extra = sum(s["dur"] for s in slots[len(picks):])
+        slots = slots[: len(picks)]
+        length -= extra
+    p.length = round(sum(s["dur"] for s in slots), 4)
+    picks = order(picks[: len(slots)])
+
+    locked = {c.source: c for c in (keep.cuts if keep else []) if c.locked}
+    by_name = {c.path.name: c for c in clips}
+    taken: dict[str, list] = {}
+    cuts: list[Cut] = []
+    slow_left = C.SLOWMO_MAX_CUTS if slowmo else 0
+    for k, (slot, pk) in enumerate(zip(slots, picks)):
+        c, d = pk.clip, slot["dur"]
+        cut = Cut(c.path.name, 0.0, d, c.kind, score=round(float(pk.score), 3), why=pk.reasons)
+        if c.kind == "photo":
+            cut.move = ("in", "out", "left", "right")[k % 4]
+            cuts.append(cut)
+            continue
+        if slow_left and c.fps >= C.SLOWMO_MIN_FPS and (slot["energy"] < .6 or pk.score >= np.median([x.score for x in picks])):
+            cut.speed = .5 if c.fps < 200 else .35
+            slow_left -= 1
+        centre = pk.start + pk.src_dur / 2
+        others = taken.setdefault(c.path.name, [])
+        for _ in range(5):
+            s = _fit_window(c, centre, source_span(cut), others)
+            if s is not None:
+                break
+            cut.speed = max(cut.speed * .8, .5 if c.fps >= 50 else .8)   # short of footage: ease the speed down a touch
+        if s is None:                                             # no room left here: use the best spare moment nearby
+            cut.speed = 1.0
+            c, s, pk = _spare(clips, pk, source_span(cut), taken, k, len(slots))
+            if c is None:
+                cuts[-1].dur += d                                 # nothing spare: let the previous shot run on
+                continue
+            cut.source, cut.score, others = c.path.name, round(float(pk.score), 3), taken.setdefault(c.path.name, [])
+        cut.start = round(s, 3)
+        others.append((s, s + source_span(cut)))
+        cut.why = why(c, int(s / C.DT), int((s + source_span(cut)) / C.DT) + 1)
+        still = c.feats.get("camera_shake")
+        if still is not None:
+            lo = int(s / C.DT)
+            calm = float(np.median(still[lo:lo + max(int(cut.dur / C.DT), 1)])) < .04 and \
+                float(np.median(c.feats["change"][lo:lo + max(int(cut.dur / C.DT), 1)])) < np.median(c.feats["change"]) * 1.1
+            cut.move = ("in", "out")[k % 2] if calm and cut.dur > 1.6 else "none"
+        cuts.append(cut)
+    for i, cut in enumerate(cuts):                                 # locked cuts return to where they were
+        old = next((c for c in locked.values()), None) if keep else None
+        if old is None:
+            break
+        j = min([x.id for x in keep.cuts].index(old.id), len(cuts) - 1)
+        old.dur = cuts[j].dur
+        cuts[j] = old
+        locked.pop(old.source)
+    p.cuts = cuts
+    starts = np.concatenate([[0], np.cumsum([c.dur for c in cuts])[:-1]])
+    join(p, [min(slots, key=lambda s: abs(s["start"] - t)) for t in starts], rng, by_name)
+    progress(.3, "Grading and framing")
+    done = [0]
+    def one(cut):
+        out = finish(cut, by_name.get(cut.source), p, None)
+        done[0] += 1
+        progress(.3 + .7 * done[0] / len(cuts), "Grading and framing")
+        return out
+    if people is not None:                                         # Vision objects stay on one thread
+        for cut in cuts:
+            finish(cut, by_name.get(cut.source), p, people)
+            done[0] += 1
+            progress(.3 + .7 * done[0] / len(cuts), "Grading and framing")
+    else:
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(one, cuts))
+    return p
+
+
+def join(p: Project, slots: list[dict], rng, by_name: dict) -> None:
+    """Choose transitions and speed ramps for a style, in step with the music's sections."""
+    st, busy = STYLES[p.style], 0
+    cuts = p.cuts
+    for i, (c, slot) in enumerate(zip(cuts, slots)):
+        if i == 0:
+            continue
+        prev = cuts[i - 1]
+        big = slot["first"]
+        kind = st["big"][int(rng.integers(len(st["big"])))] if big else st["small"][int(rng.integers(len(st["small"])))]
+        if not big and busy:
+            kind = "cut"                                            # never two flourishes in a row
+        t = TDUR[kind] * (1.4 if p.style == "calm" else 1)
+        if t and min(c.dur, prev.dur) < 1.0 and not big:
+            kind, t = "cut", 0.0
+        c.transition, c.tdur = kind, round(min(t, .6 * min(c.dur, prev.dur)), 3)
+        busy = kind not in ("cut", "fade")
+        if kind in ("whip", "whip_up", "zoom", "flash") and rng.random() < st["ramps"] * 1.6:
+            _ramp(prev, "out", by_name)
+            _ramp(c, "in", by_name)
+
+
+def _ramp(c: Cut, kind: str, by_name: dict) -> None:
+    """Add a speed ramp if the clip has usable footage for it; otherwise leave the cut alone."""
+    clip = by_name.get(c.source)
+    if c.kind != "video" or clip is None or c.ramp != "none" or c.dur < 1.3 or c.speed < .95:
+        return
+    span0 = source_span(c)
+    c.ramp = kind
+    extra = source_span(c) - span0
+    s = c.start - extra if kind == "in" else c.start              # the original moment stays at normal speed
+    if s < 0 or s + span0 + extra > clip.duration - .05:
+        c.ramp = "none"
+        return
+    lo, hi = int(s / C.DT), int((s + span0 + extra) / C.DT)
+    if float(np.percentile(clip.q[lo:hi], 5)) < C.GATES["window_min_q"]:
+        c.ramp = "none"
+        return
+    c.start = round(s, 3)
+
+
+def moments(clips: list[Clip], L: float = 2.5) -> list[dict]:
+    """Every usable moment, best first within time order: the pool the editor offers for swaps."""
+    out = []
+    for c in clips:
+        if c.kind == "video":
+            out += [(p, p.start) for p in candidates(c, L)]
+        elif c.kind == "photo":
+            p = photo_candidate(c, L)
+            out += [(p, 0.0)] if p else []
+    out.sort(key=lambda x: (x[0].clip.created + timedelta(seconds=x[1]), x[0].clip.path.name))
+    return [{"source": p.clip.path.name, "start": round(float(s), 2), "dur": round(float(min(L, p.clip.duration or L)), 2), "kind": p.clip.kind,
+             "score": round(float(p.score), 3), "why": p.reasons, "length": round(p.clip.duration, 2)} for p, s in out]

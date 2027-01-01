@@ -24,10 +24,14 @@ from .days import group_by_day, local_offsets, select_with_titles
 from .people import load_people
 from .photos import (analyse_photo, apply_clock_offsets, assign_times, collapse_bursts, find_photos,
                      live_photo_motion, parse_clock_offset)
+from . import director
+from .engine import render_project, source_span
+from .project import ASPECTS, LOOKS, STYLES
 from .render import render
+from .soundtrack import VIBES
 from .report import write_report
 from .score import compute
-from .select_moments import plan_durations, select
+from .select_moments import Pick, plan_durations, select
 
 
 def find_videos(folder: Path) -> list[Path]:
@@ -99,10 +103,19 @@ def main() -> None:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("folder", type=Path, nargs="?", default=Path("~/Movies/GoPro"))
     ap.add_argument("--length", type=float, default=30, help="reel length in seconds (default 30)")
-    ap.add_argument("--seg", type=float, default=2.5, help="target seconds per cut (default 2.5)")
+    ap.add_argument("--seg", type=float, help="target seconds per cut (default: the style and the music decide)")
     ap.add_argument("--music", type=Path, help="audio file to sync cuts to")
     ap.add_argument("--music-start", type=float, default=0, help="offset into the music (s)")
-    ap.add_argument("--clip-audio", type=float, default=0.25, help="original audio under music (0 = mute)")
+    ap.add_argument("--clip-audio", type=float, help="the clips' own sound under music, 0 = mute (default: 0.35)")
+    ap.add_argument("--style", choices=["auto", *STYLES], default="auto",
+                    help="how the reel feels: " + "; ".join(f"{k} = {v['about'].lower()}" for k, v in STYLES.items()))
+    ap.add_argument("--look", choices=LOOKS, help="colour look (default: the style's)")
+    ap.add_argument("--vibe", choices=sorted(VIBES), help="original soundtrack to compose (default: the style's)")
+    ap.add_argument("--no-music", action="store_true", help="only the clips' own sound")
+    ap.add_argument("--aspect", choices=list(ASPECTS), default="16:9", help="9:16 for phones: the crop follows the subject")
+    ap.add_argument("--title", help="opening title ('' for none; default: the folder's name or the month)")
+    ap.add_argument("--take", type=int, default=0, metavar="N", help="another take: a different soundtrack and joins")
+    ap.add_argument("--classic", action="store_true", help="the plain v0.9 edit: even hard cuts, no grading or soundtrack")
     ap.add_argument("--res", type=int, choices=[1080, 2160], default=1080)
     ap.add_argument("--diversity", type=float, default=C.DIVERSITY, help="0 = pure score, 1 = pure variety")
     ap.add_argument("--no-vision", action="store_true", help="skip CLIP/frame analysis (telemetry + audio only)")
@@ -168,6 +181,10 @@ def main() -> None:
         score_folder(clips, args.clock_offset, weights)
     except ValueError as e:
         sys.exit(str(e))
+    if not args.classic and args.days == "off":
+        return styled(args, folder, clips, people, out, work)
+    args.seg = args.seg or 2.5
+    args.clip_audio = 0.25 if args.clip_audio is None else args.clip_audio
     durations = plan_durations(args.length, args.seg, args.music, args.music_start)
     opts = dict(diversity=args.diversity, photos=args.photos, slowmo=not args.no_slowmo)
     reels: list[tuple[str, Path, list]] = []                  # (heading, output file, picks)
@@ -205,6 +222,42 @@ def main() -> None:
             print(f"\nRendering {args.res}p -> {path.name} ...")
             render(picks, path, args.res, args.music, args.music_start, args.clip_audio, args.workers)
             print(f"Done: {path}")
+
+
+def styled(args, folder: Path, clips: list, people, out: Path, work: Path) -> None:
+    """Direct, save, report on and render an edit (project.json opens in `butterfly-app` too)."""
+    music = {"seed": args.take}
+    if args.no_music:
+        music["mode"] = "none"
+    elif args.music:
+        music.update(mode="file", path=str(args.music.expanduser().resolve()), start=args.music_start)
+    if args.vibe:
+        music["vibe"] = args.vibe
+    style = director.auto_style(clips) if args.style == "auto" else args.style
+    if args.seg:                                              # --seg scales the style's own rhythm
+        STYLES[style]["pace"] = args.seg / 2.2
+    p = director.make(clips, folder, length=args.length, style=style, aspect=args.aspect, music=music, photos=args.photos, title=args.title,
+                      diversity=args.diversity, slowmo=not args.no_slowmo, people=people, seed=args.take)
+    p.look = args.look or p.look
+    p.clip_audio = p.clip_audio if args.clip_audio is None else args.clip_audio
+    p.save(work / "project.json")
+    by_name = {c.path.name: c for c in clips}
+    picks = [Pick(by_name[c.source], c.start, c.dur, c.score, c.why, speed=source_span(c) / c.dur if c.kind == "video" else 1.0) for c in p.cuts]
+    print_plan(f"Reel plan ({STYLES[style]['label']}, {p.aspect}, “{p.title}”)", picks, args.length)
+    if not args.no_report:
+        settings = f"style {style}, look {p.look}, {p.aspect}, music {p.music['mode']} {p.music['vibe'] if p.music['mode'] == 'original' else ''}"
+        print(f"\nReport: {write_report(clips, picks, folder, work / 'report', settings)}")
+    if args.dry_run or not picks:
+        return
+    print(f"\nRendering {args.res}p -> {out.name} ...")
+    last = [-1]
+
+    def progress(share, msg):
+        if int(share * 10) > last[0]:
+            last[0] = int(share * 10)
+            print(f"  {100 * share:3.0f}%  {msg}")
+    render_project(p, out, args.res, progress, workers=max(args.workers, 4))
+    print(f"Done: {out}\nTo change anything: butterfly-app {folder}")
 
 
 def print_plan(heading: str, picks: list, length: float) -> None:
