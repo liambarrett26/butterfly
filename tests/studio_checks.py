@@ -135,6 +135,10 @@ def engine_checks(tmp: Path) -> dict:
     bare, marked = render([Cut("clock.mp4", 1, 1), Cut("clock.mp4", 5, 3)], 180), render([Cut("clock.mp4", 1, 1), Cut("clock.mp4", 5, 3)], 180, logo=True)
     off = np.abs(marked - bare).max((1, 2))
     ok["logo: glass over the closing shot only, same length"] = len(bare) == len(marked) and off[:29].max() < 6 and off[75] > 25
+    spot = np.zeros((600, 800), np.float32)
+    spot[200:400, 300:500] = 1
+    import cv2
+    ok["logo: the quick wide blur matches the real one"] = np.abs(logo._blur(spot, 40) - cv2.GaussianBlur(spot, (0, 0), 40)).max() < .02
     letters, wings = logo.strokes(.1)[0], logo.strokes(.47)[0]
     spans = lambda lines: (min(p[:, 0].min() for p, _ in lines), max(p[:, 0].max() for p, _ in lines))
     ok["logo: L and B end as one butterfly, the same on both sides"] = len(letters) == 4 and len(wings) == 6 and abs(sum(spans(wings))) < .03

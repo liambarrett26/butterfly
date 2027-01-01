@@ -659,6 +659,8 @@ def _encoder(w: int, h: int, draft: bool) -> list[str]:
 
 def lanes_for(w: int, h: int) -> int:
     """How many stretches of the reel to paint side by side: what the processor and memory comfortably hold."""
+    if platform.system() == "Darwin":                              # one stretch already fills the video chip and the cores: on an M3 Pro
+        return 2 if w * h < 1e6 else 1                             # a second lane helps small previews a little and slows 4K by a tenth
     cores = os.cpu_count() or 4
     return max(1, min(cores // 4, 4 if w * h < 2e6 else 3 if w * h < 4e6 else 2))
 

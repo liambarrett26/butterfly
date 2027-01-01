@@ -89,6 +89,17 @@ def place(w: int, h: int, boxes: list) -> list[float]:
     return list(min(spots, key=cost))
 
 
+def _blur(x: np.ndarray, sigma: float) -> np.ndarray:
+    """A wide Gaussian blur, done on a smaller copy: it looks the same and costs a fraction at 4K."""
+    import cv2
+    k = int(sigma / 4)
+    if k < 2:
+        return cv2.GaussianBlur(x, (0, 0), sigma)
+    h, w = x.shape[:2]
+    small = cv2.resize(x, (max(round(w / k), 2), max(round(h / k), 2)), interpolation=cv2.INTER_AREA)
+    return cv2.resize(cv2.GaussianBlur(small, (0, 0), sigma / k), (w, h), interpolation=cv2.INTER_CUBIC)
+
+
 def draw(img: np.ndarray, u: float, x: float = .5, y: float = .5) -> np.ndarray:
     """The picture with the glass mark over it at u (0..1), centred on (x, y). Returns a new frame; img is BGR uint8."""
     import cv2
@@ -132,13 +143,13 @@ def draw(img: np.ndarray, u: float, x: float = .5, y: float = .5) -> np.ndarray:
     glass = glass + (255 - glass) * .07                                # light adds to what's there: bright skies stay blue, not white
     nx, ny = gx / 1.6, gy / 1.6                                        # light from the upper left, and its echo opposite
     lit = np.clip(nx * .55 + ny * .83, 0, 1) ** 2.2 * 235 + np.clip(-nx * .55 - ny * .83, 0, 1) ** 3 * 120
-    bright = cv2.GaussianBlur(under, (0, 0), thick * .6).mean(2) / 255    # over a bright picture the rim shows by its shade
+    bright = _blur(cv2.transform(under, np.full((1, 3), 1 / 3, np.float32)), thick * .6) / 255    # over a bright picture the rim shows by its shade
     shade = np.clip(steep / 1.6, 0, 1) ** 1.5 * (1 - d) * (.16 + .34 * bright)
     glass = glass * (1 - shade)[..., None]
     lit = np.clip(lit / 235 + .22 * np.clip(steep / 1.6, 0, 1) ** 4, 0, .95)[..., None]
     glass = glass + (255 - glass) * lit
 
-    drop = cv2.GaussianBlur(a, (0, 0), thick * .42)
+    drop = np.clip(_blur(a, thick * .42), 0, 1)
     drop = cv2.warpAffine(drop, np.float32([[1, 0, 0], [0, 1, thick * .22]]), (rw, rh), borderMode=cv2.BORDER_REPLICATE)
     base = under * (1 - .34 * shown * drop)[..., None]
     a = (a * shown)[..., None]
