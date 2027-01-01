@@ -159,6 +159,9 @@ FILL_ASPECT_TOL = 0.02   # items whose display aspect is off the reel's (16:9) b
 FILL_BLUR = 4.0          # …sit on a blurred copy of themselves: gblur sigma (px) at 1/8 output resolution
 FILL_DIM = 0.7           # brightness multiplier for that blurred background, so the item stands out
 
+HDR_WHITE_NITS = 203     # HDR light level (nits) treated as SDR white (ITU-R BT.2408 reference white)
+HDR_KNEE = 0.6           # share of SDR white (linear light) above which HDR highlights roll off
+
 # ---------------------------------------------------------------- selection
 DIVERSITY = 0.3          # MMR weight on novelty (0 = pure score, 1 = pure variety)
 WINDOW_STRIDE = 0.5      # s between candidate window starts
