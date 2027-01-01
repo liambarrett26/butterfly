@@ -242,10 +242,17 @@ def plan(vibe: str, length: float) -> tuple[float, int, list[dict], list[float]]
     return bpm, bars, secs, beats
 
 
+def _inside(secs: list[dict], length: float) -> list[dict]:
+    """Sections as heard: a short reel can end before the tune's last bars."""
+    out = [{**s, "end": min(s["end"], length)} for s in secs if s["start"] < length - .05]
+    out[-1]["end"] = length
+    return out
+
+
 def grid(vibe: str, length: float) -> Music:
     """Beats and sections only, without synthesising (instant: the editor's planning step)."""
     bpm, _, secs, beats = plan(vibe, length)
-    return Music(beats, secs, bpm)
+    return Music(beats, _inside(secs, length), bpm)
 
 
 def compose(vibe: str, length: float, seed: int = 0) -> Music:
@@ -389,7 +396,7 @@ def compose(vibe: str, length: float, seed: int = 0) -> Music:
     f = min(int(1.6 * SR), len(out) // 4)
     out[-f:] *= np.cos(np.linspace(0, np.pi / 2, f))[:, None] ** 1.5
     out = np.clip(out, -.98, .98)
-    return Music(beats, secs, bpm, out.astype(np.float32))
+    return Music(beats, _inside(secs, length), bpm, out.astype(np.float32))
 
 
 # ------------------------------------------------------------------ your own song

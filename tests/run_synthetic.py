@@ -38,6 +38,8 @@ from butterfly.score import compute  # noqa: E402
 from butterfly.render import fit_graph, render  # noqa: E402
 from butterfly.select_moments import Pick, plan_durations, select  # noqa: E402
 
+from studio_checks import studio_checks  # noqa: E402
+
 DATA = Path(__file__).resolve().parent / ".synthetic"
 DUR = 30
 
@@ -826,6 +828,7 @@ def main() -> int:
         "photo colour profiles: converted, missing or broken ones tolerated": photo_profile(),
         **cli_outputs(),
         **review_checks(),
+        **studio_checks(clips, DATA),
     }
     for name, ok in checks.items():
         print(f"  {'PASS' if ok else 'FAIL'}  {name}")
