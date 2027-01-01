@@ -1,7 +1,7 @@
 """All tunable settings live here."""
 
 DT = 0.1                 # analysis timeline resolution (s)
-CACHE_VERSION = 15        # bump to invalidate cached analyses
+CACHE_VERSION = 17        # bump to invalidate cached analyses
 OUTPUT_DIR = ".butterfly"  # Butterfly's folder inside the footage folder: cache/ and report/
 PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HEIC needs the photos extra
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
@@ -39,6 +39,27 @@ POSITIVE_PROMPTS = [
     "an exciting action sports moment",
     "wildlife in nature",
     "ancient ruins in the jungle",
+    "a cyclist doing a jump or a wheelie",
+    "a street musician performing",
+    "a lively market full of people",
+    "a city skyline lit up at night",
+]
+
+# Ordinary scenes: nothing wrong with them, nothing special. Without these, a street or a plate of food only resembles
+# the unusable footage below.
+ORDINARY_PROMPTS = [
+    "people walking along a city street",
+    "buildings and shops in a town",
+    "a road through the countryside",
+    "a person preparing food",
+    "a plate of food on a table",
+    "people sitting and talking",
+    "a crowd watching an event",
+    "the inside of a room",
+    "a car or a bus in traffic",
+    "a portrait of a person",
+    "an animal or a pet at home",
+    "a tunnel or a bridge",
 ]
 
 # What unusable footage looks like (feeds the quality gate, not interest).
@@ -63,7 +84,8 @@ ABOVE_WATER_PROMPTS = ["a photo of the sky and trees", "a photo of a person on a
 
 # A camera left running close to someone's body: never in a reel, whatever else the shot has going for it
 BODY_PROMPTS = ["a close-up of a person's torso or legs", "a close-up of body skin"]
-CLEAR_PROMPT = "a clear photo of a scene with nothing blocking the view"
+CLEAR_PROMPTS = ["a clear photo of a scene with nothing blocking the view", "a person preparing food with their hands",
+                 "a close-up portrait of a face", "people at a market"]
 
 AESTHETIC_POS = "a beautiful, well composed award-winning travel photograph"
 AESTHETIC_NEG = "a boring, badly framed photo of nothing in particular"
@@ -145,10 +167,13 @@ GATES = {
     "empty_full": 0.45,
     "ugly_lo": -0.2,          # Apple's picture-quality score (-1..1): at or below this a shot is unusable above water…
     "ugly_hi": 0.25,          # …and from here up it isn't penalised (underwater everything scores low, so it isn't used there)
+    "ugly_usual": 0.40,       # a folder whose middling shot scores below this (old phone, dull light) is judged by its own
+    "ugly_shift": 0.6,        # standards, moving both limits down by the difference, at most this far
     "ugly_floor": 0.15,
     "smudge_penalty": 0.45,   # max reduction for haze and flare across the picture (wet or sunlit lens)
-    "body_lo": -0.030,        # CLIP: closer to BODY_PROMPTS than to CLEAR_PROMPT by this much starts to count…
+    "body_lo": -0.030,        # CLIP: closer to BODY_PROMPTS than to CLEAR_PROMPTS by this much starts to count…
     "body_hi": -0.015,        # …and by this much the shot is never used
+    "body_around": 1.0,       # s either side of such a shot that count as well
     "tilt_lo": 14.0,          # degrees of tilt left alone by the gate (levelling fixes these)…
     "tilt_hi": 40.0,          # …up to clearly lying on its side
     "tilt_penalty": 0.7,
@@ -198,7 +223,9 @@ HDR_WHITE_NITS = 203     # HDR light level (nits) treated as SDR white (ITU-R BT
 HDR_KNEE = 0.6           # share of SDR white (linear light) above which HDR highlights roll off
 
 # ---------------------------------------------------------------- selection
+TWINS = 0.965            # two cuts from one clip with CLIP embeddings this alike show the same picture: a last resort
 SAME_SCENE_S = 20.0      # two cuts from one clip closer than this look alike, whatever CLIP says (fades out with distance)
+SHOT_MARGIN_S = 0.4      # keep this far from a hard cut inside a clip (its time is only known to half a second)
 WORTH_KEEPING = 0.6      # a pick squeezed by its neighbours to below this share of its score gives way to another moment
 DIVERSITY = 0.3          # MMR weight on novelty (0 = pure score, 1 = pure variety)
 WINDOW_STRIDE = 0.5      # s between candidate window starts

@@ -284,10 +284,10 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
     per_shot: dict[tuple, int] = {}
     shot_cap = 1                                             # one pick per shot, relaxed if the reel can't fill
     n_photos = 0
-    remaining = list(pool)
+    remaining, twins_ok = list(pool), False
     while remaining and len(chosen) < n_seg:
         best, best_val = None, -np.inf
-        blocked = False
+        blocked = blocked_twin = False
         for p in remaining:
             if id(p) in filler:
                 continue
@@ -306,12 +306,18 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
             if p.clip.kind == "video":                       # minutes apart is a new scene; seconds apart is the same one
                 near = min((abs(p.start - q.start) for q in chosen if q.clip is p.clip), default=C.SAME_SCENE_S)
                 red = max(red, 1 - near / C.SAME_SCENE_S)
+                if not twins_ok and p.emb is not None and any(q.clip is p.clip and q.emb is not None and float(p.emb @ q.emb) > C.TWINS for q in chosen):
+                    blocked_twin = True
+                    continue
             val = (1 - diversity) * (p.score / top) - diversity * red
             if val > best_val:
                 best, best_val = p, val
         if best is None:
             if filler:
                 filler = set()
+                continue
+            if blocked_twin:
+                twins_ok = True
                 continue
             if blocked:
                 shot_cap += 1

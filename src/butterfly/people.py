@@ -35,6 +35,19 @@ class PeopleDetector:
         """-> (faces, bodies), each [(centre x, centre y, width, height)] in 0..1 from the top left."""
         return self._look(rgb)[:2]
 
+    def things(self, rgb: np.ndarray) -> list[tuple[float, float, float, float]]:
+        """Objects that stand out from their background (an animal, a bike, a boat): boxes as in `boxes`."""
+        import objc
+
+        with objc.autorelease_pool():
+            r = self.Vision.VNGenerateObjectnessBasedSaliencyImageRequest.alloc().init()
+            handler = self.Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(self._image(rgb), None)
+            ok, _ = handler.performRequests_error_([r], None)
+            if not ok or not r.results():
+                return []
+            b = [o.boundingBox() for o in r.results()[0].salientObjects() or []]
+            return [(float(q.origin.x + q.size.width / 2), float(1 - q.origin.y - q.size.height / 2), float(q.size.width), float(q.size.height)) for q in b]
+
     def _look(self, rgb: np.ndarray, extra=()) -> tuple[list, list, dict]:
         import objc
 

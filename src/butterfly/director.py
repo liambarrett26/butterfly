@@ -24,7 +24,7 @@ from . import soundtrack as S
 from .analyse import Clip
 from .colour import HDR_TRANSFERS, photo_to_srgb, to_reel, write_lut
 from .engine import camera, info_of, matrix, placement, source_span, source_times
-from .looks import measure
+from .looks import correct, measure
 from .project import STYLES, Cut, Project
 from .score import why
 from .select_moments import candidates, moment, photo_candidate, select, shots, window_score
@@ -117,8 +117,23 @@ def salient(rgb: np.ndarray) -> tuple[float, float]:
     return float((s * x).sum() / s.sum() / w), float((s * y).sum() / s.sum() / h)
 
 
-def subject(rgb: np.ndarray, people=None) -> tuple[float, float]:
-    """Centre of interest in 0..1: faces first, then bodies, then whatever stands out."""
+def _warmest(x: np.ndarray) -> tuple[float, float]:
+    """Underwater, colour-corrected (0..1 RGB): animals and people are warmer than the water around them; foam is not."""
+    import cv2
+    f = cv2.resize(x.astype(np.float32), (96, max(2, round(96 * x.shape[0] / x.shape[1]))), interpolation=cv2.INTER_AREA)
+    warm = cv2.GaussianBlur(f[..., 0] - f[..., 1:].mean(2), (0, 0), 2.5)
+    warm = warm - cv2.GaussianBlur(warm, (0, 0), 14)
+    h, w = warm.shape
+    y, x_ = np.mgrid[0:h, 0:w]
+    warm = (warm - np.percentile(warm, 60)) * np.exp(-(((x_ / w - .5) / .5) ** 2 + ((y / h - .55) / .28) ** 2) / 2)
+    s = np.clip(warm / (warm.max() + 1e-6) - .5, 0, None) ** 2 + 1e-9
+    return float((s * x_).sum() / s.sum() / w), float((s * y).sum() / s.sum() / h)
+
+
+def subject(rgb: np.ndarray, people=None, grade: dict | None = None) -> tuple[float, float]:
+    """Centre of interest in 0..1: faces first, then bodies, then objects, then whatever stands out.
+
+    grade: the cut's measured colour correction; things are easier to find with it applied."""
     if people is not None:
         faces, bodies = people.boxes(rgb)
         big = max((b[2] * b[3] for b in faces), default=0)
@@ -128,6 +143,15 @@ def subject(rgb: np.ndarray, people=None) -> tuple[float, float]:
                 a = np.array(group)
                 wt = a[:, 2] * a[:, 3]
                 return float((a[:, 0] * wt).sum() / wt.sum()), float((a[:, 1] * wt).sum() / wt.sum())
+    if grade:
+        fixed = correct(rgb / 255., grade)
+        rgb = np.ascontiguousarray((np.clip(fixed, 0, 1) * 255).astype(np.uint8))
+    if people is not None and hasattr(people, "things"):
+        box = max(people.things(rgb), key=lambda b: b[2] * b[3], default=None)
+        if box and box[2] < .6:
+            return box[0], box[1]
+    if grade and grade.get("water", 0) > .5:
+        return _warmest(fixed)
     return salient(rgb)
 
 
@@ -258,7 +282,7 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
     if cut.turn == 2:
         frames = frames[:, ::-1, ::-1]
     if crops:
-        cut.focus = smooth_path([[a * cut.dur, *subject(np.ascontiguousarray(f), people)] for a, f in zip(at, frames)], cut.dur)
+        cut.focus = smooth_path([[a * cut.dur, *subject(np.ascontiguousarray(f), people, cut.grade)] for a, f in zip(at, frames)], cut.dur)
     if check:
         keep_heads(cut, [(a * cut.dur, _heads(np.ascontiguousarray(f), people)) for a, f in zip(at, frames)], dw, dh, w, h)
     return cut
@@ -273,6 +297,7 @@ def _fit_window(clip: Clip, centre: float, span: float, taken: list[tuple[float,
         return None
     lo_t, hi_t = 0.0, clip.duration
     for a, b in shots(clip) or []:
+        a, b = a + C.SHOT_MARGIN_S * (a > 0), b - C.SHOT_MARGIN_S * (b < clip.duration)
         if a <= centre < b and b - a >= span:
             lo_t, hi_t = a, b
     first, last = max(lo_t, centre - span / 2 - reach), min(hi_t - span, centre - span / 2 + reach)
@@ -291,6 +316,7 @@ def _spare(clips: list[Clip], near, span: float, taken: dict, k: int, n: int):
     """(clip, start, pick) for an unused moment, preferring good ones shot around the same time."""
     pool = [x for c in clips if c.kind == "video" for x in candidates(c, span) if x.dur >= span - .01]
     pool = [x for x in pool if not any(x.start < e and x.start + span > b for b, e in taken.get(x.clip.path.name, []))]
+    pool = [x for x in pool if x.score >= .3 * near.score]            # better a longer last shot than a poor extra one
     if not pool or k == 0:
         return None, None, None
     gap = lambda x: abs((moment(x) - moment(near)).total_seconds())

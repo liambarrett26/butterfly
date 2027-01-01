@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.ndimage import maximum_filter1d
 
 from . import config as C
 from .analyse import Clip
@@ -49,16 +50,24 @@ def _people_parts(f: dict, n: int) -> dict:
             "people": np.clip(f["n_people"][:n] / 3, 0, 1)}
 
 
-def _looks_gates(f: dict, n: int) -> dict:
+def _standard(clips: list[Clip]) -> float:
+    """How far (≤ 0) to lower the picture-quality limits for footage that is plain throughout."""
+    b = [c.feats["beauty"][c.feats["underwater"] < .5] if "underwater" in c.feats else c.feats["beauty"] for c in clips if "beauty" in c.feats]
+    b = np.concatenate(b or [np.zeros(0)])
+    return float(np.clip(np.median(b) - G["ugly_usual"], -G["ugly_shift"], 0)) if len(b) else 0.0
+
+
+def _looks_gates(f: dict, n: int, shift: float = 0.0) -> dict:
     """Gates from what the picture shows: a poor picture, a hazy lens, someone's body close up."""
     out, under = {}, _ramp(f["underwater"][:n], .3, .7) if "underwater" in f else np.zeros(n)
     if "beauty" in f:
-        ugly = 1 - _ramp(f["beauty"][:n], G["ugly_lo"], G["ugly_hi"])
+        ugly = 1 - _ramp(f["beauty"][:n], G["ugly_lo"] + shift, G["ugly_hi"] + shift)
         out["ugly"] = 1 - (1 - G["ugly_floor"]) * ugly * (1 - under)
     if "smudge" in f:
         out["smudge"] = 1 - G["smudge_penalty"] * _ramp(f["smudge"][:n], .5, .95) * (1 - under)
     if "body" in f:
-        out["body"] = 1 - _ramp(f["body"][:n], G["body_lo"], G["body_hi"])
+        near = maximum_filter1d(f["body"][:n], 2 * int(G["body_around"] / C.DT) + 1, mode="nearest")
+        out["body"] = 1 - _ramp(near, G["body_lo"], G["body_hi"])
     return out
 
 
@@ -94,6 +103,7 @@ def _compute_photos(photos: list[Clip], W: dict) -> None:
         return
     P = C.PHOTO
     norm = {k: _folder_norm(photos, k) for k in ("semantic", "aesthetic", "colour")}
+    standard = _standard(photos)
     mid = float(np.median([c.feats["sharpness"][0] for c in photos]))
     for c in photos:
         f, z = c.feats, np.zeros(1)
@@ -105,7 +115,7 @@ def _compute_photos(photos: list[Clip], W: dict) -> None:
         }
         if "clip_bad" in f:
             gates["clip_bad"] = 1 - (1 - G["clip_bad_floor"]) * _ramp(f["clip_bad"], G["clip_bad_start"], G["clip_bad_full"])
-        gates.update(_looks_gates(f, 1))
+        gates.update(_looks_gates(f, 1, standard))
         q = np.ones(1)
         for g in gates.values():
             q = q * g
@@ -125,6 +135,7 @@ def _compute_videos(clips: list[Clip], W: dict) -> None:
     blur_thr = np.percentile(sharp_all, G["blur_pct"]) if sharp_all.size else None
     sharp_mid = np.percentile(sharp_all, 50) if sharp_all.size else None
 
+    standard = _standard(clips)
     for c in clips:
         n, f = c.n, c.feats
         t = np.arange(n) * C.DT
@@ -165,7 +176,7 @@ def _compute_videos(clips: list[Clip], W: dict) -> None:
             bad = np.maximum(_ramp(f["clip_bad"][:n], G["clip_bad_start"], G["clip_bad_full"]),
                              under * _ramp(f["clip_bad"][:n], G["empty_start"], G["empty_full"]))
             gates["clip_bad"] = 1 - (1 - G["clip_bad_floor"]) * bad
-        gates.update(_looks_gates(f, n))
+        gates.update(_looks_gates(f, n, standard))
         if "grav_x" in f:
             a = np.abs(np.degrees(np.arctan2(f["grav_x"][:n], f["grav_y"][:n])))
             lean = np.minimum(a, 180 - a) * (np.hypot(f["grav_x"][:n], f["grav_y"][:n]) > .6)

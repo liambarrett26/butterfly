@@ -126,11 +126,19 @@ def style(x: np.ndarray, look: str) -> np.ndarray:
     return np.clip(x, 0, 1)
 
 
+def _no_neon(x: np.ndarray, before: np.ndarray) -> np.ndarray:
+    """Stop a look from pushing colours that were strong already."""
+    was, now = np.ptp(before, axis=-1)[..., None], np.ptp(x, axis=-1)[..., None]
+    allowed = was * (1 + .4 * np.clip(1 - was / .75, 0, 1)) + .08 * np.clip(1 - was / .5, 0, 1)
+    y = (x @ LUMA)[..., None]
+    return y + (x - y) * np.minimum(1, allowed / np.maximum(now, 1e-6))
+
+
 def grade(x: np.ndarray, g: dict, look: str, amount: float) -> np.ndarray:
     x = np.clip(np.asarray(x, float), 0, 1)
     x = correct(x, g)
     amount *= 1 - .7 * (g or {}).get("water", 0.0)              # a restored underwater picture is already a strong grade
-    return np.clip(x + (style(x, look) - x) * amount, 0, 1)
+    return np.clip(x + (_no_neon(style(x, look), x) - x) * amount, 0, 1)
 
 
 def write_cube(path: Path, g: dict, look: str, amount: float, size: int = 33) -> Path:
