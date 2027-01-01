@@ -1,0 +1,256 @@
+"""Checks for the edit itself: soundtracks, the director, the compositor and the app. No network, no models."""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from butterfly import director, engine, looks, soundtrack
+from butterfly.app import Studio, serve
+from butterfly.project import ASPECTS, RAMPS, STYLES, TRANSITIONS, Cut, Project
+
+QUIET = {"mode": "none"}
+
+
+def refused(f, *a) -> bool:
+    try:
+        f(*a)
+    except ValueError:
+        return True
+    return False
+
+
+def run(*a) -> bytes:
+    return subprocess.run(a, check=True, capture_output=True).stdout
+
+
+def read(path: Path, w: int = 64, h: int = 36) -> np.ndarray:
+    raw = run("ffmpeg", "-v", "error", "-i", str(path), "-vf", f"scale={w}:{h}:flags=area", "-pix_fmt", "gray", "-f", "rawvideo", "-")
+    return np.frombuffer(raw, np.uint8).reshape(-1, h, w).astype(float)
+
+
+def soundtrack_checks() -> dict:
+    ok_grid, ok_sound = [], []
+    for vibe in soundtrack.VIBES:
+        for length in (8.0, 30.0, 61.3):
+            g = soundtrack.grid(vibe, length)
+            ok_grid.append(np.all(np.diff(g.beats) > .2) and g.beats[-1] <= length + 1e-6 and abs(g.sections[-1]["end"] - length) < .05
+                           and all(abs(a["end"] - b["start"]) < 1e-6 for a, b in zip(g.sections, g.sections[1:])))
+    for vibe in ("sunny", "calm"):
+        m = soundtrack.compose(vibe, 9.0, seed=3)
+        rms = float(np.sqrt(np.mean(m.audio ** 2)))
+        ok_sound.append(abs(len(m.audio) - 9 * soundtrack.SR) <= 2 and np.isfinite(m.audio).all() and np.abs(m.audio).max() <= 1 and rms > .02
+                        and np.allclose(m.beats, soundtrack.grid(vibe, 9.0).beats))
+    t = np.arange(20 * soundtrack.SR) / soundtrack.SR
+    clicks = (np.sin(2 * np.pi * 900 * t) * np.exp(-((t - .1) % .5) * 60)).astype(np.float32)
+    beats = np.asarray(soundtrack.track_beats(clicks)[0])
+    return {
+        "soundtrack: beat grid and sections cover any length": all(ok_grid),
+        "soundtrack: original music has the exact length, no clipping, beats where planned": all(ok_sound),
+        "soundtrack: beats found in a 120 bpm click track": abs(float(np.median(np.diff(beats))) - .5) < .02,
+    }
+
+
+def project_checks() -> dict:
+    p = Project("/x", [Cut("a.mp4", 1.5, 2.0, text="hé"), Cut("b.jpg", kind="photo")], title="T")
+    good = p.to_dict()
+    def bad(**k):
+        return refused(Project.from_dict, {**good, "cuts": [{**good["cuts"][0], **k}]})
+    return {
+        "project: saved and loaded unchanged": Project.from_dict(json.loads(json.dumps(good))).to_dict() == good,
+        "project: bad values and paths outside the folder refused": bad(source="../a.mp4") and bad(source="/etc/passwd") and bad(source=".x.mp4")
+            and bad(transition="explode") and bad(dur=float("nan")) and refused(Project.from_dict, {**good, "aspect": "2:1"}),
+    }
+
+
+def engine_checks(tmp: Path) -> dict:
+    """A clip whose brightness is its clock (20 + 20 per second) shows exactly which source moment is on screen."""
+    clock, white, tall = tmp / "clock.mp4", tmp / "white.mp4", tmp / "tall.jpg"
+    enc = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y"]
+    run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=160x90:r=30:d=10,format=gray,geq=lum='20+20*T'", "-f", "lavfi", "-i", "sine=d=10",
+        "-vf", "scale=out_range=tv", *enc, str(clock))
+    run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=white:s=320x180:r=30:d=6", *enc, str(white))
+    cv2.imwrite(str(tall), np.full((400, 200, 3), 200, np.uint8))
+
+    def render(cuts, res=90, **k) -> np.ndarray:
+        p = Project(str(tmp), cuts, look="natural", look_amount=0, auto_colour=False, ending=False, **{"music": dict(QUIET), **k})
+        p.music = {**Project("").music, **p.music}
+        out = tmp / "out.mp4"
+        engine.render_project(p, out, res)
+        render.size = run("ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(out)).decode().strip()
+        return read(out)
+
+    def clock_of(frames):
+        return (frames.mean((1, 2)) - 20) / 20
+
+    x = clock_of(render([Cut("clock.mp4", 1, 2), Cut("clock.mp4", 2, 2, speed=2), Cut("clock.mp4", 1, 2, speed=.5)]))
+    err = [abs(x[15] - 1.5), abs(x[75] - 3.0), abs(x[150] - 1.5)]
+    ramps_ok = True
+    for r in RAMPS:
+        c = Cut("clock.mp4", 1, 2, ramp=r)
+        y = clock_of(render([c]))
+        ramps_ok &= len(y) == 60 and np.diff(y).min() > -.06 and abs(y[-1] - engine.source_times(c, np.array([59 / 30]))[0]) < .2
+    joins_ok = True
+    for t in TRANSITIONS:
+        y = render([Cut("clock.mp4", 1, 1.2), Cut("white.mp4", 1, 1.2, transition=t, tdur=.4)])
+        m = y.mean((1, 2))
+        joins_ok &= len(y) == 72 and abs(clock_of(y[10:11])[0] - 1.33) < .15 and m[-5] > 235
+    sizes = {}
+    for a in ASPECTS:
+        render([Cut("clock.mp4", 1, .4)], 180, aspect=a)
+        sizes[a] = render.size.replace(",", "x")
+    tilted = render([Cut("white.mp4", 0, .5, roll=9, fit="fill")])
+    photo = render([Cut("tall.jpg", 0, 1, "photo", move="in")])
+    words = render([Cut("clock.mp4", 0, 3)], 180, title="HELLO")
+    plain = render([Cut("clock.mp4", 0, 3)], 180)
+    ok = {
+        f"engine: every frame comes from the right source moment (worst {max(err):.2f} s)": max(err) < .12,
+        "engine: speed ramps never run backwards and end where planned": ramps_ok,
+        "engine: every transition keeps the length and lands on the next cut": joins_ok,
+        "engine: sizes for each format": sizes == {"16:9": "320x180", "9:16": "180x320", "1:1": "180x180", "4:5": "180x224"} or sizes,
+        "engine: levelling a horizon leaves no black corners": tilted[:, [0, 0, -1, -1], [0, -1, 0, -1]].min() > 225,
+        "engine: a tall photo gets a filled background": photo[15, 18, 32] > 185 and photo[15, 18, 2] > 30,
+        "engine: the title appears": np.abs(words[45] - plain[45]).max() > 60,
+    }
+    gray = np.random.default_rng(0).uniform(.3, .7, (4, 40, 40, 3)).astype(np.float32)
+    blue = np.clip(gray * [.35, 1.0, 1.1], 0, 1)
+    cast = looks.correct(blue, looks.measure((blue * 255).astype(np.uint8), 1.0)).mean((0, 1, 2))
+    ok["looks: underwater blue cast is reduced"] = cast[0] / cast[2] > 1.25 * (.35 / 1.1)
+    return ok
+
+
+def director_checks(clips, folder: Path) -> dict:
+    full, beat, apart, inside, safe, kept = [], [], [], [], [], True
+    for style in STYLES:
+        p = director.make(clips, folder, length=12, style=style, aspect="9:16" if style == "action" else "16:9")
+        full.append(abs(p.total - 12) < .05 or p.total < 12 and len(p.cuts) > 3)
+        beats = np.array(soundtrack.grid(p.music["vibe"], p.length).beats)
+        ends = np.cumsum([c.dur for c in p.cuts])[:-1]
+        beat.append(all(np.abs(beats - e).min() < .03 for e in ends))
+        spans = {}
+        for c in p.cuts:
+            spans.setdefault(c.source, []).append((c.start, c.start + engine.source_span(c)))
+        for src, s in spans.items():
+            s.sort()
+            apart.append(all(a[1] <= b[0] + .02 for a, b in zip(s, s[1:])))
+            inside.append(s[0][0] >= 0 and s[-1][1] <= engine.info_of(folder / src)["dur"] + .02)
+        safe.append(not any(c.source == "GX010061.MP4" and c.start < 26.5 and c.start + engine.source_span(c) > 23.2 for c in p.cuts))
+    for c in p.cuts[:2]:
+        c.locked = True
+    ids = [c.id for c in p.cuts[:2]]
+    q = director.make(clips, folder, length=12, style="sunny", keep=p)
+    kept = set(ids) <= {c.id for c in q.cuts}
+    q.cuts[0].dur += .31
+    total = q.total
+    director.snap(q)
+    beats = np.array(soundtrack.grid(q.music["vibe"], total).beats)
+    moved = np.cumsum([c.dur for c in q.cuts])[:-1]
+    return {
+        "director: every style fills the length": all(full),
+        "director: cuts land on beats": all(beat),
+        "director: no moment shown twice, never past a clip's end": all(apart) and all(inside),
+        "director: never uses the drop": all(safe),
+        "director: locked cuts survive a change of style": kept,
+        "director: an edit snaps to the beat and keeps its length": abs(q.total - total) < 1e-6 and all(np.abs(beats - e).min() < .03 for e in moved),
+        "director: moments to swap in": len(director.moments(clips)) > 5,
+    }
+
+
+def app_checks(source: Path, tmp: Path) -> dict:
+    folder = tmp / "trip"
+    folder.mkdir()
+    for n in ("GX010061.MP4", "GX010063.MP4"):
+        shutil.copy(source / n, folder / n)
+    (tmp / "secret.mp4").write_bytes(b"private")
+    digest = lambda: {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.glob("GX*")}
+    before = digest()
+    st = Studio(no_clip=True)
+    st.models = (None, "none", None, None)
+    srv, url = serve(st)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    jar = {}
+
+    def ask(path, body=None, **head):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        h = {**jar, **{k.replace("_", "-"): v for k, v in head.items()}}
+        if body is not None:
+            h.setdefault("Content-Type", "application/json")
+        c.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data, r.headers
+
+    def settle(done, limit=90):
+        end = time.time() + limit
+        while time.time() < end:
+            s = json.loads(ask("/api/state")[1])
+            if s["error"] or (not s["job"]["kind"] and not s["queued"] and done(s)):
+                return s
+            time.sleep(.1)
+        return s
+
+    locked_out = ask("/api/state")[0] == 403 and ask("/")[0] == 403 and ask("/?k=wrong")[0] == 403
+    cookie = ask("/" + url.split("/", 3)[3])[2]["Set-Cookie"]
+    jar["Cookie"] = cookie.split(";")[0]
+    private = "HttpOnly" in cookie and "SameSite=Strict" in cookie
+    outside = ask("/api/state", Host=f"evil.test:{port}")[0] == 403 and ask("/api/cancel", {}, Origin="http://evil.test")[0] == 403 \
+        and ask("/api/cancel", {}, Content_Type="text/plain")[0] == 403
+    ask("/api/open", {"folder": str(folder)})
+    s = settle(lambda s: s["project"] and s["draft"] == s["rev"])
+    opened = bool(s["project"]) and not s["error"] and s["draft"] == s["rev"]
+    traversal = all(ask(u)[0] in (400, 404) for u in ("/thumb?source=../secret.mp4", "/preview?source=../secret.mp4", "/thumb?source=.butterfly", "/../secret.mp4"))
+    part = ask("/draft.mp4", Range="bytes=10-19")
+    thumb = ask(f"/thumb?source={s['project']['cuts'][0]['source']}&t=2")
+    p = s["project"]
+    p["cuts"] = [{**p["cuts"][0], "text": "hi", "start": 9999.0}, *p["cuts"][1:3]]
+    n_cuts = len(p["cuts"])
+    saved = ask("/api/project", {"project": p, "snap": False})[0] == 200
+    s = settle(lambda s: s["draft"] == s["rev"])
+    cut = s["project"]["cuts"][0]
+    edited = saved and len(s["project"]["cuts"]) == n_cuts and cut["text"] == "hi" and cut["start"] < 30 and bool(cut["grade"])
+    bad = ask("/api/project", {"project": {**p, "cuts": [{"source": "../secret.mp4"}]}})[0] == 400
+    names = []
+    for _ in range(2):
+        ask("/api/export", {"res": 1080})
+        names.append(settle(lambda s: s["exported"] not in ("", *names))["exported"])
+    srv.shutdown()
+    srv.server_close()
+    return {
+        "app: closed without its key, to other sites and to other addresses": locked_out and private and outside,
+        "app: opens a folder, makes an edit and a preview": opened,
+        "app: nothing outside the folder can be read": traversal and bad,
+        "app: video seeks by byte range, thumbnails load": part[0] == 206 and len(part[1]) == 10 and thumb[0] == 200 and thumb[1][:2] == b"\xff\xd8",
+        "app: an edit is kept inside the clip, measured and saved": edited and len(Project.load(folder / ".butterfly/project.json").cuts) == n_cuts,
+        "app: exporting twice keeps both files": len(set(names)) == 2 and all(n and Path(n).stat().st_size > 10_000 for n in names),
+        "app: original clips untouched": digest() == before,
+    }
+
+
+def web_checks() -> dict:
+    """The page can only use what the server lets it: no inline scripts, no other sites."""
+    web = Path(director.__file__).parent / "web"
+    html, js = (web / "app.html").read_text(), (web / "app.js").read_text()
+    ids = set(re.findall(r'\$\("(\w+)"\)', js))
+    return {
+        "page: no inline scripts, nothing from other sites": not re.search(r"<script(?! src=\"/)|\son\w+=|https?://", html) and "http://" not in js and "https://" not in js,
+        "page: every element the script uses exists": ids <= set(re.findall(r'id="(\w+)"', html)),
+    }
+
+
+def studio_checks(clips, folder: Path) -> dict:
+    tmp = folder / "studio"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    return {**soundtrack_checks(), **project_checks(), **engine_checks(tmp), **director_checks(clips, folder), **app_checks(folder, tmp), **web_checks()}

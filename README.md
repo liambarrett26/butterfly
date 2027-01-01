@@ -4,12 +4,12 @@
 
 **Local highlight reels from your holiday footage.**
 
-Butterfly turns a folder of clips into a short highlight reel on your own Mac.
-It looks at the frames with on-device vision models and listens to the audio.
-GoPro clips also carry telemetry (motion, orientation, GPS), which Butterfly
-reads too. From all that it picks the best moments and cuts them together,
-optionally on the beat of a song. GoPro and phone videos work today; photos
-are planned.
+Butterfly turns a folder of clips and photos into a short, finished film on
+your own Mac. It looks at the frames with on-device vision models, listens to
+the audio and reads the telemetry in GoPro clips (motion, orientation, GPS).
+It picks the best moments and cuts them to the beat of a soundtrack it writes
+for the reel, with matched colours, level horizons, titles and transitions.
+Then you can change anything in a local editor.
 
 Nothing is uploaded. There's no account, no cloud processing and no Wi-Fi
 offload. You copy the footage over USB-C or from a card reader, and run it.
@@ -31,6 +31,37 @@ doing this locally, and a lot faster.
 Butterfly's first prototype scored moments by raw motion and learned the
 obvious lesson: dropping the camera is not a highlight. The current design is
 built around that.
+
+## The app
+
+```bash
+butterfly-app                     # choose a folder in the window
+butterfly-app ~/Movies/GoPro      # or open one straight away
+butterfly-app --install           # adds Butterfly to ~/Applications (macOS)
+```
+
+It opens in your browser, but runs entirely on this computer: the server only
+answers on `127.0.0.1`, to the window it opened. Open a folder and it makes a
+first edit by itself. After that:
+
+- **Style** changes the cutting, music, colour and transitions together. Pick
+  a length, or ask for another take. Locked cuts stay.
+- **The timeline is real.** Every cut is as wide as it is long, under the
+  music's sections and beats. Drag to reorder, drag an edge to trim, press
+  Delete to remove. Cut points snap to the beat.
+- **Cut** trims on a filmstrip and sets speed, speed ramps, transition, camera
+  move, framing, level, sound and a caption.
+- **Moments** shows everything good Butterfly found. Hover to play, click to
+  swap one in.
+- **Music** offers five original soundtracks, or your own song.
+- **Colour** offers six looks over automatic correction.
+- **Format** switches between 16:9, 9:16, 1:1 and 4:5; the crop follows the
+  subject.
+- **Export** writes Full HD or 4K next to your clips, never over an earlier
+  export.
+
+Edits save as you go to `.butterfly/project.json`. Undo is ⌘Z, play is space,
+and the arrow keys step through the cuts.
 
 ## How it works
 
@@ -71,11 +102,19 @@ with the camera hitting the sand doesn't make the reel.
  per-clip timelines (cached) → folder-wide normalisation → quality gates × interest
         │
         ▼
- candidate windows → diversity-aware selection (MMR) → chronological order
+ soundtrack (composed, or your song) → beats and sections → cut slots
         │
-        ├── optional beat grid from music (librosa)
         ▼
- ffmpeg (VideoToolbox) → highlights.mp4  +  HTML report explaining every pick
+ candidate windows → diversity-aware selection (MMR) → opener, time order, closer
+        │
+        ▼
+ per cut: horizon, colour correction, subject tracking, speed, transition
+        │
+        ▼
+ project.json ⇄ butterfly-app
+        │
+        ▼
+ compositor → ffmpeg (VideoToolbox) → highlights.mp4  +  HTML report
 ```
 
 ### Signals
@@ -145,11 +184,17 @@ Face. After that, Butterfly works fully offline.
 butterfly ~/Movies/GoPro --dry-run
 open ~/Movies/GoPro/.butterfly/report/index.html
 
-# 2. Render a 30-second reel
+# 2. Render a 30-second reel, with a soundtrack composed for it
 butterfly ~/Movies/GoPro
 
-# 3. Or cut it to the beat of a song
+# 3. A vertical one, with fast cuts
+butterfly ~/Movies/GoPro --style action --aspect 9:16
+
+# 4. Or cut it to the beat of your own song
 butterfly ~/Movies/GoPro --music ~/Music/track.mp3
+
+# 5. Change anything by hand
+butterfly-app ~/Movies/GoPro
 ```
 
 `python -m butterfly …` and `python reel.py …` (from the repository root)
@@ -171,10 +216,18 @@ faster than decoding 4K HEVC.
 | Flag | Default | What it does |
 |---|---|---|
 | `--length` | 30 | Reel length in seconds |
-| `--seg` | 2.5 | Target seconds per cut |
-| `--music` | — | Song to sync cuts to (every 1/2/4/8 beats) |
+| `--style` | auto | `sunny`, `action`, `cinematic`, `chill`, `calm` or `clean`: cutting, music, colour and transitions together |
+| `--look` | the style's | Colour look: `natural`, `sunny`, `cinematic`, `vivid`, `film` or `mono` |
+| `--vibe` | the style's | Soundtrack to compose: `sunny`, `drive`, `epic`, `chill` or `calm` |
+| `--aspect` | 16:9 | `16:9`, `9:16`, `1:1` or `4:5`; the crop follows the subject |
+| `--title` | folder or month | Opening title; `''` for none |
+| `--take` | 0 | Another take: a different tune and different joins |
+| `--classic` | off | The plain v0.9 edit: hard cuts, no grading, no soundtrack. `--days` uses it too |
+| `--seg` | the style's | Target seconds per cut |
+| `--music` | — | Your own song instead of a composed one |
+| `--no-music` | off | Only the clips' own sound |
 | `--music-start` | 0 | Start offset into the song (s) |
-| `--clip-audio` | 0.25 | Volume of the original audio under the music (0 = mute) |
+| `--clip-audio` | 0.35 | Volume of the original audio under the music (0 = mute) |
 | `--res` | 1080 | Output resolution: 1080 or 2160 |
 | `--diversity` | 0.3 | 0 = pure score, 1 = maximum visual variety |
 | `--no-clip` | off | Classic CV only, no vision model |
@@ -252,11 +305,18 @@ butterfly/
 │   ├── analyse.py           per-clip orchestration and cache
 │   ├── score.py             normalisation, quality gates, interest
 │   ├── select_moments.py    candidate windows, MMR selection, beat plan
-│   ├── render.py            ffmpeg cutting, concat, music mix
+│   ├── soundtrack.py        composes original music; finds the beats in a song
+│   ├── director.py          turns scored footage into an edit: slots, order, framing, joins
+│   ├── project.py           the edit itself (project.json)
+│   ├── looks.py             automatic colour correction and looks
+│   ├── engine.py            the compositor: speed, transitions, titles, sound mix
+│   ├── app.py, web/         `butterfly-app`: the local editor
+│   ├── render.py            the plain v0.9 render (`--classic`, `--days`)
 │   ├── colour.py            one colour format for every cut: HDR to SDR, range, photo profiles
 │   └── report.py            HTML report and timelines
 ├── tests/
-│   └── run_synthetic.py     synthetic regression suite
+│   ├── run_synthetic.py     synthetic regression suite
+│   └── studio_checks.py     its checks for the soundtrack, director, compositor and app
 ├── docs/design/             design proposals for upcoming milestones
 ├── reel.py                  compatibility shim for `python reel.py …`
 ├── pyproject.toml
@@ -313,7 +373,7 @@ done. Fixes and tuning in between are patch releases.
 
 ### Verified
 
-Tested end-to-end on synthetic clips with injected telemetry (88 / 88 checks
+Tested end-to-end on synthetic clips with injected telemetry (117 / 117 checks
 passing, also in CI):
 
 | Situation | Expected | Result |
@@ -338,6 +398,7 @@ passing, also in CI):
 | Shots (scene change at 10 s) | two shots; one pick per shot; relaxed to fill the reel | ✓ |
 | Faces (simulated detector) | a face in view raises interest there only | ✓ |
 | Audio events (simulated tagger) | laughter raises interest there only; wind gates at most ×0.7 | ✓ |
+| Soundtracks, director, compositor, app | exact length, cuts on beats, no moment twice, right source frame at any speed, closed to other sites, footage untouched | ✓ |
 | Mixed colour formats (SDR limited / full range / untagged, HLG, PQ, photo) | same colours in every cut, whichever comes first | ✓ |
 | Slow motion (120 fps clip) | half speed from half the source, slot length kept, 30 fps untouched | ✓ |
 | Smart in/out points | a cut moves off a quality dip, onto a motion onset, never overlapping | ✓ |
@@ -442,11 +503,11 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
 
 ### Later
 - [ ] Multi-camera: align two cameras by time or GPS and cut between angles
-- [ ] Vertical (9:16) reels
-- [ ] Music by default: your own song or set of songs (`--music FILE|DIR`), or
-  a bundled library of free tracks chosen by vibe. A download script and
-  manifest are tracked in git; the tracks themselves aren't. Low priority:
-  which tracks to bundle is still to be explored
+- [x] Vertical (9:16) reels
+- [x] Music by default: a soundtrack composed for each reel, so there are no
+  tracks to bundle or license
+- [x] An editor: preview, timeline, swap, trim, export
+- [ ] The styled edit for `--days` (it still uses the plain render)
 
 ## Known limitations
 
@@ -464,6 +525,15 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
 ## Changelog
 
 - **Unreleased**
+  - The app: `butterfly-app` opens a local editor with a live preview, a real
+    timeline, a gallery of moments to swap in, undo, and export.
+  - Styled reels by default: `--style`, `--look`, `--vibe`, `--aspect`,
+    `--title`, `--take`. The old plain edit is `--classic`.
+  - Original soundtracks, composed on your computer to the reel's exact length.
+    Cuts land on the beat and follow the music's sections.
+  - A new compositor: whips, zooms, flashes, light leaks and fades, speed
+    ramps, captions, titles, subject-following crops, and levelled horizons.
+  - Automatic colour correction, with reds restored underwater, and six looks.
   - Fixed: reel colours. Every cut is now converted to the same format (BT.709,
     limited range) before joining. HDR (HLG, PQ) video is tone-mapped instead of
     looking grey, photos no longer look washed out next to GoPro clips, and the

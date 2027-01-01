@@ -33,6 +33,8 @@ PAN_MOVE = 0.05             # slow sideways drift, share of the frame
 RAMP_FAST, RAMP_S = 4.0, 0.45   # speed ramps: peak speed-up, and seconds to settle
 TITLE_S = 2.8
 
+EXACT = "flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"   # the fast path darkens shadows by 3 levels
+
 
 class Cancelled(Exception):
     pass
@@ -112,7 +114,7 @@ class Frames:
         self.c, self.n0, self.count = c, n0, n1 - n0
         self.proc = None
         cube = write_cube(tmp / f"grade_{c.id}.cube", c.grade if p.auto_colour else {}, p.look, p.look_amount)
-        grade = f"scale=in_color_matrix=bt709:in_range=tv,format=gbrp,lut3d=file='{cube}':interp=tetrahedral,format=bgr24"
+        grade = f"scale=in_color_matrix=bt709:in_range=tv:{EXACT},format=gbrp,lut3d=file='{cube}':interp=tetrahedral,format=bgr24"
         if c.kind == "photo":
             self._photo(path, w, h, grade)
             return
@@ -630,7 +632,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
                     kicks[f:f + 12] = np.maximum(kicks[f:f + 12], p.punch * tail[: max(total - f, 0)])
         silent = tmp / "video.mp4"
         cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-",
-               "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"] + _encoder(w, h, draft) + ENCODER_TAGS + [str(silent)]
+               "-vf", f"scale=in_range=pc:out_color_matrix=bt709:out_range=tv:{EXACT},format=yuv420p"] + _encoder(w, h, draft) + ENCODER_TAGS + [str(silent)]
         errf = open(tmp / "enc.log", "w+b")
         enc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errf)
         live: dict[int, tuple[Frames, queue.Queue, threading.Event]] = {}

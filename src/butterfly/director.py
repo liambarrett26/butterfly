@@ -367,9 +367,12 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
     p.length = round(sum(s["dur"] for s in slots), 4)
     picks = order(picks[: len(slots)])
 
-    locked = {c.source: c for c in (keep.cuts if keep else []) if c.locked}
+    locked = [c for c in (keep.cuts if keep else []) if c.locked]
     by_name = {c.path.name: c for c in clips}
     taken: dict[str, list] = {}
+    for c in locked:
+        if c.kind == "video":
+            taken.setdefault(c.source, []).append((c.start, c.start + source_span(c)))
     cuts: list[Cut] = []
     slow_left = C.SLOWMO_MAX_CUTS if slowmo else 0
     for k, (slot, pk) in enumerate(zip(slots, picks)):
@@ -393,7 +396,12 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
             cut.speed = 1.0
             c, s, pk = _spare(clips, pk, source_span(cut), taken, k, len(slots))
             if c is None:
-                cuts[-1].dur += d                                 # nothing spare: let the previous shot run on
+                last = cuts[-1]
+                last.dur += d                                     # nothing spare: let the previous shot run on
+                if last.kind == "video":                          # from a little earlier if its clip would end
+                    have = by_name[last.source].duration - .1
+                    last.speed = min(last.speed, max(last.speed * have / source_span(last), .1))
+                    last.start = round(max(min(last.start, have - source_span(last)), 0), 3)
                 continue
             cut.source, cut.score, others = c.path.name, round(float(pk.score), 3), taken.setdefault(c.path.name, [])
         cut.start = round(s, 3)
@@ -406,14 +414,13 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
                 float(np.median(c.feats["change"][lo:lo + max(int(cut.dur / C.DT), 1)])) < np.median(c.feats["change"]) * 1.1
             cut.move = ("in", "out")[k % 2] if calm and cut.dur > 1.6 else "none"
         cuts.append(cut)
-    for i, cut in enumerate(cuts):                                 # locked cuts return to where they were
-        old = next((c for c in locked.values()), None) if keep else None
-        if old is None:
-            break
-        j = min([x.id for x in keep.cuts].index(old.id), len(cuts) - 1)
+    used = set()
+    for old in locked[: len(cuts)]:                                # locked cuts return to where they were
+        want = min([x.id for x in keep.cuts].index(old.id), len(cuts) - 1)
+        j = min((i for i in range(len(cuts)) if i not in used), key=lambda i: abs(i - want))
+        used.add(j)
         old.dur = cuts[j].dur
         cuts[j] = old
-        locked.pop(old.source)
     p.cuts = cuts
     starts = np.concatenate([[0], np.cumsum([c.dur for c in cuts])[:-1]])
     join(p, [min(slots, key=lambda s: abs(s["start"] - t)) for t in starts], rng, by_name)
@@ -453,11 +460,11 @@ def join(p: Project, slots: list[dict], rng, by_name: dict) -> None:
         c.transition, c.tdur = kind, round(min(t, .6 * min(c.dur, prev.dur)), 3)
         busy = kind not in ("cut", "fade")
         if kind in ("whip", "whip_up", "zoom", "flash") and rng.random() < st["ramps"] * 1.6:
-            _ramp(prev, "out", by_name)
-            _ramp(c, "in", by_name)
+            _ramp(prev, "out", by_name, cuts)
+            _ramp(c, "in", by_name, cuts)
 
 
-def _ramp(c: Cut, kind: str, by_name: dict) -> None:
+def _ramp(c: Cut, kind: str, by_name: dict, cuts: list[Cut] = ()) -> None:
     """Add a speed ramp if the clip has usable footage for it; otherwise leave the cut alone."""
     clip = by_name.get(c.source)
     if c.kind != "video" or clip is None or c.ramp != "none" or c.dur < 1.3 or c.speed < .95:
@@ -466,7 +473,8 @@ def _ramp(c: Cut, kind: str, by_name: dict) -> None:
     c.ramp = kind
     extra = source_span(c) - span0
     s = c.start - extra if kind == "in" else c.start              # the original moment stays at normal speed
-    if s < 0 or s + span0 + extra > clip.duration - .05:
+    e = s + span0 + extra
+    if s < 0 or e > clip.duration - .05 or any(o is not c and o.source == c.source and s < o.start + source_span(o) and e > o.start for o in cuts):
         c.ramp = "none"
         return
     lo, hi = int(s / C.DT), int((s + span0 + extra) / C.DT)

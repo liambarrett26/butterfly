@@ -91,7 +91,7 @@ function removeCut(id) {
 const newId = () => Math.random().toString(16).slice(2, 10).padEnd(8, "0");
 function fromMoment(m, dur) {
   return {source: m.source, kind: m.kind, start: m.start, dur: dur || (m.kind === "photo" ? 2 : Math.min(m.dur, 2.5)), speed: 1, ramp: "none", transition: "cut",
-    tdur: 0, fit: "auto", focus: [], move: m.kind === "photo" ? "in" : "none", roll: 0, turn: 0, grade: {}, volume: 1, text: "", score: m.score, why: m.why, locked: false, id: newId()};
+    tdur: 0, fit: "auto", focus: [], move: m.kind === "photo" ? "in" : "none", roll: 0, sway: [], turn: 0, grade: {}, volume: 1, text: "", score: m.score, why: m.why, locked: false, id: newId()};
 }
 function useMoment(m, replace) {
   const c = selected();
@@ -231,7 +231,7 @@ const PANES = {
       i ? select("Joins with", c.transition, NAMES, v => change(p => Object.assign(p.cuts[i], {transition: v, tdur: {cut: 0, fade: .55, dip: .9, leak: .8}[v] ?? .42}))) : null,
       select("Camera", c.move, {none: "Still", in: "Push in", out: "Pull out", left: "Drift left", right: "Drift right"}, v => set("move", v)),
       select("Framing", c.fit, {auto: "Automatic", fill: "Fill and follow", fit: "Show everything"}, v => set("fit", v)),
-      c.kind === "video" ? slider("Level", c.roll, -15, 15, .5, v => v.toFixed(1) + "°", v => set("roll", v, "roll")) : null,
+      c.kind === "video" ? slider("Level", c.roll, -15, 15, .5, v => v.toFixed(1) + "°", v => change(p => Object.assign(p.cuts[i], {roll: v, sway: []}), {group: "roll" + c.id})) : null,
       c.kind === "video" ? slider("Sound", c.volume, 0, 3, .1, pct, v => set("volume", v, "vol")) : null,
       text("Caption", c.text, v => set("text", v, "text"), "None"),
       hint(reasons(c.why) ? "Picked for " + reasons(c.why) + "." : ""),

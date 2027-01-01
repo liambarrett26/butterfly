@@ -244,7 +244,10 @@ def styled(args, folder: Path, clips: list, people, out: Path, work: Path) -> No
                       diversity=args.diversity, slowmo=not args.no_slowmo, people=people, seed=args.take)
     p.look = args.look or p.look
     p.clip_audio = p.clip_audio if args.clip_audio is None else args.clip_audio
-    p.save(work / "project.json")
+    saved = work / "project.json"
+    if saved.exists():                                        # it may hold edits made in the app
+        saved.replace(work / "project.previous.json")
+    p.save(saved)
     by_name = {c.path.name: c for c in clips}
     picks = [Pick(by_name[c.source], c.start, c.dur, c.score, c.why, speed=source_span(c) / c.dur if c.kind == "video" else 1.0) for c in p.cuts]
     print_plan(f"Reel plan ({STYLES[style]['label']}, {p.aspect}, “{p.title}”)", picks, args.length)
