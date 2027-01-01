@@ -52,16 +52,23 @@ first edit by itself. After that:
 - **Cut** trims on a filmstrip and sets speed, speed ramps, transition, camera
   move, framing, level, sound and a caption.
 - **Moments** shows everything good Butterfly found. Hover to play, click to
-  swap one in.
-- **Music** offers five original soundtracks, or your own song.
+  swap one in. Or describe what you remember ("someone jumping in", "the
+  chairlift") and it finds it, using the vision model on your computer.
+- **Photos** finds the best photographs hiding in your videos and saves them at
+  full quality to `Butterfly photos/`, from the sharpest frame nearby.
+- **Gauges** draw speed, height and your route on the reel, from the GoPro's own
+  GPS. Coordinates are never written anywhere.
+- **Music** offers five original soundtracks you can listen to first, or your own song.
 - **Colour** offers six looks over automatic correction.
 - **Format** switches between 16:9, 9:16, 1:1 and 4:5; the crop follows the
   subject.
-- **Export** writes Full HD or 4K next to your clips, never over an earlier
-  export.
+- **Export** writes Full HD or 4K next to your clips, in one or several formats
+  at once, never over an earlier export.
 
 Edits save as you go to `.butterfly/project.json`. Undo is ⌘Z, play is space,
-and the arrow keys step through the cuts.
+S splits a cut, P saves the picture as a photo, and the arrow keys step through
+the cuts. Each time Butterfly remakes the reel, the one before is kept under
+**Earlier versions**.
 
 ## How it works
 
@@ -225,6 +232,9 @@ faster than decoding 4K HEVC.
 | `--classic` | off | The plain v0.9 edit: hard cuts, no grading, no soundtrack. `--days` uses it too |
 | `--seg` | the style's | Target seconds per cut |
 | `--music` | — | Your own song instead of a composed one |
+| `--gauge` | auto | `off`, `speed` or `full` (speed, height and route), from the GoPro's GPS. `auto` shows speed on fast action reels |
+| `--units` | metric | `metric` or `imperial`, for the gauges |
+| `--lettering` | auto | The title's letters: `modern`, `bold`, `elegant` or `glass` |
 | `--no-logo` | off | End without the glass butterfly |
 | `--no-music` | off | Only the clips' own sound |
 | `--music-start` | 0 | Start offset into the song (s) |
@@ -311,6 +321,9 @@ butterfly/
 │   ├── director.py          turns scored footage into an edit: slots, order, framing, joins
 │   ├── project.py           the edit itself (project.json)
 │   ├── looks.py             automatic colour correction and looks
+│   ├── journey.py           GPS: speed, height, route, and the gauges that show them
+│   ├── search.py            find moments by describing them
+│   ├── stills.py            the best photographs in the videos
 │   ├── logo.py              the closing mark: LB becomes a glass butterfly
 │   ├── engine.py            the compositor: speed, transitions, titles, sound mix
 │   ├── proxies.py           small copies of 4K clips, for quick previews
@@ -377,7 +390,7 @@ done. Fixes and tuning in between are patch releases.
 
 ### Verified
 
-Tested end-to-end on synthetic clips with injected telemetry (125 / 125 checks
+Tested end-to-end on synthetic clips with injected telemetry (135 / 135 checks
 passing, also in CI):
 
 | Situation | Expected | Result |
@@ -539,6 +552,11 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
     shot behind it. The last shot lingers to make room. `--no-logo` skips it.
   - Quick previews: only the cuts an edit touches are repainted, and 4K clips get
     small working copies in `.butterfly/proxies` (exports read the originals).
+  - Gauges for speed, height and route. This also fixed a bug: HERO5 to HERO11
+    speeds read as almost zero, because the telemetry library scales them wrongly.
+  - Search your footage by describing it, and a photo finder.
+  - Glass titles, split, earlier versions, several export formats at once, and a
+    redesigned app. `CACHE_VERSION` is 18.
   - Work runs side by side: three clips are analysed at once (the models take turns
     on the GPU), and on bigger processors the reel is painted in several stretches.
   - A new compositor: whips, zooms, flashes, light leaks and fades, speed

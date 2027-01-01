@@ -27,7 +27,7 @@ from .photos import (analyse_photo, apply_clock_offsets, assign_times, collapse_
                      live_photo_motion, parse_clock_offset)
 from . import director
 from .engine import render_project, source_span
-from .project import ASPECTS, LOOKS, STYLES
+from .project import ASPECTS, LETTERING, LOOKS, STYLES
 from .render import render
 from .soundtrack import VIBES
 from .report import write_report
@@ -56,7 +56,7 @@ def load_scorer(no_vision: bool, no_clip: bool, model: str, pretrained: str):
 
 
 def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: bool, vision: bool,
-                   photos: list[Path] = (), tagger=None, people=None, progress=None) -> list:
+                   photos: list[Path] = (), tagger=None, people=None, progress=None, seen=None) -> list:
     """Analyse (or load cached) videos and photos, printing one line per video;
     -> videos ≥ 1 s and photos, in shooting order. Photos need vision, so --no-vision skips them."""
     live = live_photo_motion(files, photos) if vision else set()
@@ -81,6 +81,8 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
                 f = jobs[job]
                 c, took = job.result()
                 left.remove(f)
+                if seen:
+                    seen(f.name)
                 tell(i / max(total, 1), f"Watching {left[0].name}" if left else "")
                 if c.duration < 1.0:
                     continue
@@ -95,6 +97,8 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
     for i, f in enumerate(photos if vision else []):
         tell((len(files) + .2 * i) / max(total, 1), f"Looking at {f.name}")
         try:
+            if seen:
+                seen(f.name)
             stills.append(analyse_photo(f, scorer, folder / C.OUTPUT_DIR / "cache", tag, refresh, people))
         except Exception as e:  # unreadable file, or HEIC without the photos extra
             skipped.append(f"{f.name} ({e})")
@@ -130,6 +134,9 @@ def main() -> None:
     ap.add_argument("--look", choices=LOOKS, help="colour look (default: the style's)")
     ap.add_argument("--vibe", choices=sorted(VIBES), help="original soundtrack to compose (default: the style's)")
     ap.add_argument("--no-logo", action="store_true", help="end without the glass butterfly")
+    ap.add_argument("--gauge", choices=["auto", "off", "speed", "full"], default="auto", help="speed (and height and route) from the GoPro's GPS, drawn on the reel (auto: speed, on fast action reels)")
+    ap.add_argument("--units", choices=["metric", "imperial"], default="metric", help="for the gauges")
+    ap.add_argument("--lettering", choices=list(LETTERING), default="auto", help="the title's letters (default: the style's; glass matches the closing mark)")
     ap.add_argument("--no-music", action="store_true", help="only the clips' own sound")
     ap.add_argument("--aspect", choices=list(ASPECTS), default="16:9", help="9:16 for phones: the crop follows the subject")
     ap.add_argument("--title", help="opening title ('' for none; default: the folder's name or the month)")
@@ -259,6 +266,7 @@ def styled(args, folder: Path, clips: list, people, out: Path, work: Path) -> No
                       diversity=args.diversity, slowmo=not args.no_slowmo, people=people, seed=args.take)
     p.look = args.look or p.look
     p.logo = not args.no_logo
+    p.gauge, p.units, p.lettering = p.gauge if args.gauge == "auto" else args.gauge, args.units, args.lettering
     p.clip_audio = p.clip_audio if args.clip_audio is None else args.clip_audio
     saved = work / "project.json"
     if saved.exists():                                        # it may hold edits made in the app

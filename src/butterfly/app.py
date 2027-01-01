@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -24,6 +25,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -32,15 +34,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import numpy as np
+
 from . import config as C
-from . import director
-from .engine import Cancelled, FrameCache, info_of, light, music_for, render_project, source_span
+from . import director, journey, looks
+from .engine import Cancelled, FrameCache, info_of, light, music_for, render_project, render_still, source_span
 from .proxies import Proxies
-from .project import ASPECTS, LOOKS, RAMPS, STYLES, TRANSITIONS, Project
-from .soundtrack import VIBES
+from .project import ASPECTS, LETTERING, LOOKS, RAMPS, STYLES, TRANSITIONS, Cut, Project
+from .soundtrack import SR, VIBES, compose
 
 WEB = Path(__file__).parent / "web"
 DRAFT_RES = 480
+PHOTOS = "Butterfly photos"                              # a folder of their own, so they never count as footage
+VERSIONS = 30                                            # earlier edits kept per folder
 RECENT = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "butterfly" / "recent.json"
 
 
@@ -60,11 +66,19 @@ class Studio:
         self.job = {"kind": "", "share": 0.0, "msg": ""}
         self.error = ""
         self.exported = ""
+        self.exports: list[str] = []
         self.queue: list[tuple[str, dict]] = []
         self.cancel = threading.Event()
         self.models = None
         self.cache = FrameCache()
         self.make_opts: dict = {}
+        self.files: list[str] = []                       # what is being analysed, and which of it is done
+        self.done: list[str] = []
+        self.trip: dict = {}                             # distance, top speed and heights, once measured
+        self.stills: list[str] = []
+        self.samples = Path(tempfile.mkdtemp(prefix="butterfly_samples_"))
+        atexit.register(shutil.rmtree, self.samples, True)
+        self.sample_lock = threading.Lock()
         self.stale: dict[str, bool] = {}                 # cuts to measure again: id -> from scratch?
         self.thumb_slots = threading.Semaphore(4)
         self.proxies = Proxies(lambda: bool(self.job["kind"] or self.queue))
@@ -130,9 +144,10 @@ class Studio:
             raise ValueError(f"No videos or photos in “{path.name}”. Butterfly looks in the folder itself, not in folders inside it.")
         with self.lock:
             self.folder, self.clips, self.moments, self.project, self.draft_rev, self.exported = path, [], [], None, -1, ""
+            self.files, self.done, self.trip = [f.name for f in [*files, *photos]], [], {}
         self._load_models()
         scorer, tag, tagger, people = self.models
-        clips = analyse_folder(path, files, scorer, tag, False, True, photos, tagger, people, progress=self.tell)
+        clips = analyse_folder(path, files, scorer, tag, False, True, photos, tagger, people, progress=self.tell, seen=self.done.append)
         if not clips:
             raise ValueError("Nothing usable: every clip is shorter than a second")
         score_folder(clips, weights=load_weights("auto", path)[0])
@@ -151,10 +166,17 @@ class Studio:
                 self.project, self.rev = project, self.rev + 1
         remember(path)
         self.proxies.start(path, [c.path for c in clips if c.kind == "video"])
+        threading.Thread(target=self._measure_trip, args=(path, [c.path for c in clips if c.kind == "video"]), daemon=True).start()
         if project and project.cuts:
             self.put("draft")
         else:
             self.put("make", opts={})
+
+    def _measure_trip(self, folder: Path, paths: list[Path]) -> None:
+        trip = journey.stats(paths)
+        with self.lock:
+            if folder == self.folder:
+                self.trip = trip
 
     def _do_make(self, opts: dict) -> None:
         if not self.clips:
@@ -170,9 +192,50 @@ class Studio:
             raise ValueError("Nothing here is good enough to use: every moment is too dark, blurred or shaky")
         p = Project.from_dict(p.to_dict())               # same checks as edits from the window
         with self.lock:
+            before = self.project
+            if before:                                   # choices about the whole reel outlive a new take
+                p.units, p.lettering, p.logo = before.units, before.lettering, before.logo
+                if before.style == p.style or before.gauge != "off":
+                    p.gauge = before.gauge
+                self.keep_version(before)
             self.project, self.rev = p, self.rev + 1
             p.save(self.folder / C.OUTPUT_DIR / "project.json")
         self.put("draft")
+
+    def keep_version(self, p: Project) -> None:
+        """Put an edit aside before it is replaced, so it can be brought back another day."""
+        place = self.folder / C.OUTPUT_DIR / "versions"
+        try:
+            p.save(place / f"{int(time.time() * 1000)}.json")
+            for old in sorted(place.glob("*.json"))[:-VERSIONS]:
+                old.unlink()
+        except OSError:
+            pass
+
+    def versions(self) -> list[dict]:
+        """Earlier edits of this folder, newest first."""
+        out = []
+        for f in sorted((self.folder / C.OUTPUT_DIR / "versions").glob("*.json"), reverse=True) if self.folder else []:
+            try:
+                p = Project.load(f)
+                c = p.cuts[0]
+                out.append({"name": f.stem, "at": int(f.stem) / 1000, "style": STYLES[p.style]["label"], "aspect": p.aspect, "length": round(p.total, 1),
+                            "cuts": len(p.cuts), "title": p.title, "source": c.source, "start": c.start})
+            except (ValueError, TypeError, KeyError, IndexError, OSError):
+                continue
+        return out
+
+    def restore(self, name: str) -> int:
+        """Bring an earlier edit back; the current one is put aside in its place."""
+        if not re.fullmatch(r"\d{1,20}", name):
+            raise ValueError("no such version")
+        with self.lock:
+            p = Project.load(self.folder / C.OUTPUT_DIR / "versions" / f"{name}.json")
+            p.cuts = [c for c in p.cuts if (self.folder / c.source).is_file()]
+            if not p.cuts:
+                raise ValueError("the clips in that version are no longer in the folder")
+            self.keep_version(self.project)
+            return self.edit(p.to_dict(), False)
 
     def edit(self, d: dict, snap: bool) -> int:
         """Take an edited project from the window; re-measure what changed, in the background."""
@@ -232,10 +295,31 @@ class Studio:
         with self.lock:
             if rev == self.rev:
                 self.draft_rev = rev
+        best = max((c for c in p.cuts), key=lambda c: c.score)       # the picture for the first screen
+        try:
+            shutil.copyfile(self.look(best.source, best.start + source_span(best) / 2, p.look), folder / C.OUTPUT_DIR / "cover.jpg")
+        except (OSError, ValueError):
+            pass
 
-    def _do_export(self, res: int) -> None:
+    def _do_export(self, res: int, aspects: list[str] | None = None) -> None:
         with self.lock:
-            p = Project.from_dict(self.project.to_dict())
+            first = Project.from_dict(self.project.to_dict())
+        todo, made = aspects or [first.aspect], []
+        for k, a in enumerate(todo):
+            p = first
+            if a != first.aspect:                        # another shape: every cut is framed again for it
+                p = Project.from_dict({**first.to_dict(), "aspect": a})
+                by_name = {c.path.name: c for c in self.clips}
+                for c in p.cuts:
+                    roll, turn, vol, sway = c.roll, c.turn, c.volume, c.sway
+                    director.finish(c, by_name.get(c.source), p, self.models[3] if self.models else None)
+                    c.roll, c.turn, c.volume, c.sway = roll, turn, vol, sway
+            told = f"{a} ({k + 1} of {len(todo)})" if len(todo) > 1 else ""
+            made.append(str(self._export_one(p, res, lambda s, m, k=k, told=told: self.tell((k + s) / len(todo), told or m))))
+        with self.lock:
+            self.exported, self.exports = made[-1], made
+
+    def _export_one(self, p: Project, res: int, tell) -> Path:
         name = re.sub(r"[^\w\- ]+", "", p.title).strip() or "highlights"
         suffix = "" if p.aspect == "16:9" else "_" + p.aspect.replace(":", "x")
         out = self.folder / f"highlights_{name.replace(' ', '_')}{suffix}{'_4K' if res >= 2160 else ''}.mp4"
@@ -243,9 +327,106 @@ class Studio:
         while out.exists():                              # never replace an export you may have liked
             out = out.with_stem(re.sub(r"~\d+$", "", out.stem) + f"~{n}")
             n += 1
-        render_project(p, out, res, self.tell, cancel=self.cancel)
+        return render_project(p, out, res, tell, cancel=self.cancel)
+
+    def still(self, t: float) -> Path:
+        """Save the picture at t as a full-quality photo."""
         with self.lock:
-            self.exported = str(out)
+            if self.project is None:
+                raise ValueError("no project open")
+            p = Project.from_dict(self.project.to_dict())
+        name = (re.sub(r"[^\w\- ]+", "", p.title).strip() or "still").replace(" ", "_")
+        n = 1
+        while (out := self.folder / PHOTOS / f"{name}_{n}.jpg").exists():
+            n += 1
+        render_still(p, t, out)
+        with self.lock:
+            self.stills.append(out.name)
+        return out
+
+    def photos(self) -> list[dict]:
+        from .stills import best
+        return best(self.clips)
+
+    def save_photos(self, items: list[dict]) -> list[str]:
+        """Save moments of the videos as full-quality photos: the sharpest frame nearby, levelled and balanced, whole frame."""
+        from .stills import sharpest
+        with self.lock:
+            p, folder, by_name = self.project, self.folder, {c.path.name: c for c in self.clips}
+        made = []
+        for d in items[:40]:
+            path = self._source(str(d.get("source", "")))
+            c = by_name.get(path.name)
+            if c is None or c.kind != "video":
+                raise ValueError("no such clip")
+            t = sharpest(path, min(max(float(d.get("t", 0)), 0), max(c.duration - .1, 0)))
+            i = info_of(path)
+            cut = Cut(path.name, max(t - .02, 0), .5)
+            one = Project(str(folder), [cut], look=p.look if p else "natural", look_amount=.6, auto_colour=True, aspect="16:9" if i["w"] >= i["h"] else "9:16")
+            director.finish(cut, c, one, None)
+            cut.move, cut.sway = "none", []
+            n = 1
+            while (out := folder / PHOTOS / f"{path.stem}_{n}.jpg").exists():
+                n += 1
+            render_still(one, 0, out, min(i["w"], i["h"], 2160))
+            made.append(out.name)
+        with self.lock:
+            self.stills += made
+        return made
+
+    def search(self, text: str, like: tuple[str, float] | None) -> list[dict]:
+        from . import search
+        scorer = self.models[0] if self.models else None
+        if text and not hasattr(scorer, "encode"):
+            raise ValueError("Searching by words needs the vision model (the “vision” extra)")
+        return search.find(self.clips, scorer, text, like)
+
+    def sample(self, vibe: str) -> Path:
+        """A few seconds of a soundtrack, from where it gets going."""
+        if vibe not in VIBES:
+            raise ValueError("no such soundtrack")
+        out = self.samples / f"{vibe}.m4a"
+        with self.sample_lock:
+            if not out.exists():
+                from scipy.io import wavfile
+                m = compose(vibe, 30.0, 0)
+                at = next((s["start"] for s in m.sections if s["energy"] >= .8), 6.0)
+                x = m.audio[int(at * SR):int((at + 12) * SR)].copy()
+                n = int(.8 * SR)
+                x[-n:] *= np.linspace(1, 0, n)[:, None]
+                wavfile.write(out.with_suffix(".wav"), SR, x)
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(out.with_suffix(".wav")), "-c:a", "aac", "-b:a", "160k", str(out)], check=True, capture_output=True)
+        return out
+
+    def wave(self, n: int = 600) -> list[float]:
+        """How loud the reel's music is, n steps along it, 0..1."""
+        with self.lock:
+            p = self.project
+        m = music_for(p) if p and p.cuts else None
+        if m is None:
+            return []
+        x = np.abs(m.audio).max(1) if m.audio.ndim > 1 else np.abs(m.audio)
+        edges = np.linspace(0, len(x), n + 1).astype(int)
+        v = np.array([np.sqrt((x[a:b] ** 2).mean()) if b > a else 0.0 for a, b in zip(edges, edges[1:])])
+        return [round(float(q), 3) for q in v / max(float(v.max()), 1e-6)]
+
+    def look(self, source: str, t: float, look: str) -> Path:
+        """One frame as a colour look really shows it."""
+        if look not in LOOKS:
+            raise ValueError("no such look")
+        base = self.thumb(source, t, 320)
+        with self.lock:
+            p = self.project
+        g = next((c.grade for c in p.cuts if c.source == source and c.grade), {}) if p and p.auto_colour else {}
+        out = base.with_name(f"{base.stem}_{look}_{hashlib.sha1(json.dumps(g, sort_keys=True).encode()).hexdigest()[:8]}.jpg")
+        if not out.exists():
+            from PIL import Image
+            x = np.asarray(Image.open(base).convert("RGB"), np.float32) / 255
+            x = np.clip(looks.grade(x, g, look, 1.0), 0, 1)
+            tmp = out.with_suffix(f".{threading.get_ident()}.tmp")
+            Image.fromarray((x * 255 + .5).astype(np.uint8)).save(tmp, "JPEG", quality=84)
+            tmp.replace(out)
+        return out
 
     # ---------------------------------------------------------------- what the window shows
 
@@ -254,8 +435,10 @@ class Studio:
         with self.lock:
             p = self.project
             d = {"folder": str(self.folder) if self.folder else "", "job": self.job, "queued": [q[0] for q in self.queue], "error": self.error,
-                 "rev": self.rev, "draft": self.draft_rev, "exported": self.exported, "moments": len(self.moments),
+                 "rev": self.rev, "draft": self.draft_rev, "exported": self.exported, "exports": self.exports, "trip": self.trip, "moments": len(self.moments),
                  "project": p.to_dict() if p else None}
+        if not p:
+            d["files"], d["done"] = self.files, list(self.done)
         if p and p.cuts:
             try:
                 m = music_for(p, synth=False)
@@ -329,6 +512,22 @@ def recents() -> list[str]:
         return []
 
 
+def recent_cards() -> list[dict]:
+    """The folders on the first screen, with enough about each edit to recognise it."""
+    out = []
+    for i, r in enumerate(recents()):
+        d = {"path": r, "name": Path(r).name, "cover": False}
+        try:
+            f = Path(r) / C.OUTPUT_DIR / "project.json"
+            p = Project.load(f)
+            d |= {"title": p.title, "style": STYLES[p.style]["label"], "length": round(p.total, 1), "aspect": p.aspect, "at": f.stat().st_mtime,
+                  "cover": (Path(r) / C.OUTPUT_DIR / "cover.jpg").is_file()}
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        out.append({**d, "i": i})
+    return out
+
+
 def choose(what: str) -> str:
     """The system's own file dialog (macOS). '' when cancelled."""
     if platform.system() != "Darwin":
@@ -342,7 +541,7 @@ def choose(what: str) -> str:
 
 OPTIONS = {
     "styles": {k: {"label": v["label"], "about": v["about"], "look": v["look"], "vibe": v["vibe"]} for k, v in STYLES.items()},
-    "looks": list(LOOKS), "aspects": list(ASPECTS), "transitions": list(TRANSITIONS), "ramps": list(RAMPS),
+    "looks": list(LOOKS), "aspects": list(ASPECTS), "transitions": list(TRANSITIONS), "ramps": list(RAMPS), "gauges": journey.GAUGES, "lettering": {k: k.capitalize() for k in LETTERING},
     "vibes": {k: {"label": v["label"], "about": v["about"]} for k, v in VIBES.items()},
 }
 
@@ -428,22 +627,39 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/":
                 return self._file(WEB / "app.html", "text/html; charset=utf-8")
-            if u.path in ("/app.js", "/app.css"):
+            if u.path in ("/app.js", "/app.css", "/logo.svg"):
                 return self._file(WEB / u.path[1:])
             if u.path == "/api/state":
                 return self._json(st.state())
             if u.path == "/api/options":
-                return self._json({**OPTIONS, "recent": recents(), "dialog": platform.system() == "Darwin"})
+                return self._json({**OPTIONS, "recent": recent_cards(), "dialog": platform.system() == "Darwin", "search": not st.no_clip})
             if u.path == "/api/moments":
                 return self._json(st.moments)
             if u.path == "/thumb":
                 return self._file(st.thumb(q.get("source", ""), float(q.get("t", 0)), int(q.get("w", 320))), "image/jpeg", True)
             if u.path == "/preview":
                 return self._file(st.preview(q.get("source", ""), float(q.get("start", 0)), float(q.get("dur", 2.5))), "video/mp4", True)
+            if u.path == "/look":
+                return self._file(st.look(q.get("source", ""), float(q.get("t", 0)), q.get("look", "")), "image/jpeg", True)
+            if u.path == "/sample":
+                return self._file(st.sample(q.get("vibe", "")), "audio/mp4", True)
+            if u.path == "/cover":
+                return self._file(Path(recents()[int(q.get("i", 0))]) / C.OUTPUT_DIR / "cover.jpg", "image/jpeg")
+            if u.path == "/exported.mp4" and st.exports:
+                return self._file(Path(st.exports[min(max(int(q.get("i", 0)), 0), len(st.exports) - 1)]), "video/mp4")
+            if u.path == "/api/wave":
+                return self._json(st.wave())
+            if u.path == "/api/versions":
+                return self._json(st.versions())
+            if u.path == "/api/photos":
+                return self._json(st.photos())
+            if u.path == "/api/search":
+                like = (q["source"], float(q.get("t", 0))) if "source" in q else None
+                return self._json(st.search(q.get("q", ""), like))
             if u.path == "/draft.mp4" and st.folder:
                 return self._file(st.folder / C.OUTPUT_DIR / "draft.mp4", "video/mp4")
             self._json({"error": "not found"}, 404)
-        except FileNotFoundError:
+        except (FileNotFoundError, IndexError):
             self._json({"error": "not found"}, 404)
         except ValueError as e:
             self._json({"error": str(e)}, 400)
@@ -473,12 +689,23 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/project":
                 return self._json({"rev": st.edit(d["project"], bool(d.get("snap")))})
             elif self.path == "/api/export":
-                st.put("export", res=2160 if int(d.get("res", 1080)) >= 2160 else 1080)
+                shapes = d.get("aspects") or None
+                if shapes and (not isinstance(shapes, list) or any(a not in ASPECTS for a in shapes)):
+                    raise ValueError("unknown format")
+                st.put("export", res=2160 if int(d.get("res", 1080)) >= 2160 else 1080, aspects=list(dict.fromkeys(shapes)) if shapes else None)
+            elif self.path == "/api/still":
+                return self._json({"file": st.still(float(d.get("t", 0))).name})
+            elif self.path == "/api/photos":
+                return self._json({"files": st.save_photos(list(d.get("items") or []))})
+            elif self.path == "/api/restore":
+                return self._json({"rev": st.restore(str(d.get("name", "")))})
             elif self.path == "/api/cancel":
                 st.cancel.set()
             elif self.path == "/api/reveal":
-                if st.exported and platform.system() == "Darwin":
-                    subprocess.run(["open", "-R", st.exported], check=False)
+                name = str(d.get("still") or "")
+                show = str(st.folder / PHOTOS / name) if name and name in st.stills else st.exported
+                if show and platform.system() == "Darwin":
+                    subprocess.run(["open", "-R", show], check=False)
             elif self.path == "/api/label":
                 from .review import upsert_label
                 st._source(d.get("clip", ""))

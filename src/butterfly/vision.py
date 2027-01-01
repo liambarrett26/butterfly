@@ -156,7 +156,7 @@ class ClipScorer:
                                  device=self.device).view(1, 3, 1, 1)
         self.std = torch.tensor(cfg.get("std", (0.26862954, 0.26130258, 0.27577711)),
                                 device=self.device).view(1, 3, 1, 1)
-        tok = open_clip.get_tokenizer(model_name)
+        tok = self.tokenise = open_clip.get_tokenizer(model_name)
 
         with torch.no_grad():
             def enc(texts):
@@ -170,6 +170,12 @@ class ClipScorer:
             self.body, self.clear = enc(C.BODY_PROMPTS), enc(C.CLEAR_PROMPTS)
         self.scale = float(self.model.logit_scale.exp().item()) if hasattr(self.model, "logit_scale") else 100.0
         print(f"  CLIP {model_name} ({pretrained or 'random'}) on {self.device}", file=sys.stderr)
+
+    def encode(self, texts: list[str]) -> np.ndarray:
+        """Words -> [N, D] unit vectors that can be compared with the frames' embeddings."""
+        with GPU, self.torch.no_grad():
+            e = self.model.encode_text(self.tokenise(texts).to(self.device)).float()
+            return (e / e.norm(dim=-1, keepdim=True)).cpu().numpy()
 
     def _prep(self, frames: np.ndarray):
         torch = self.torch

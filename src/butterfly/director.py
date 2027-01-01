@@ -618,7 +618,21 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
         return out
     with ThreadPoolExecutor(4) as ex:
         list(ex.map(one, cuts))
+    if style == "action" and quick(p, folder) >= .4:
+        p.gauge = "speed"
     return p
+
+
+def quick(p: Project, folder: Path, kmh: float = 20) -> float:
+    """Share of the reel's cuts where GPS says the camera was really moving."""
+    from .journey import track
+    n = 0
+    for c in p.cuts:
+        tr = track(Path(folder) / c.source) if c.kind == "video" else None
+        if tr is not None:
+            m = (tr["t"] >= c.start) & (tr["t"] <= c.start + source_span(c)) & (tr["ok"] > 0)
+            n += bool(m.any() and tr["speed"][m].max() * 3.6 > kmh)
+    return n / max(len(p.cuts), 1)
 
 
 def join(p: Project, slots: list[dict], rng, by_name: dict) -> None:

@@ -122,6 +122,14 @@ def draw(img: np.ndarray, u: float, x: float = .5, y: float = .5) -> np.ndarray:
     for p, t in lines:
         q = ((p * size + [mx - x0, my - y0]) * k * 16).round().astype(np.int32)
         cv2.polylines(mask, [q.reshape(-1, 1, 2)], False, 255, max(int(round(thick * t * k)), 1), cv2.LINE_AA, 4)
+    out[y0:y1, x0:x1] = glass(under, mask, thick, shown, k)
+    return out
+
+
+def glass(under: np.ndarray, mask: np.ndarray, thick: float, shown: float = 1.0, k: int = 1) -> np.ndarray:
+    """Clear glass in the shape of mask (uint8, k times finer than the picture) over `under` (BGR float32). thick: of its strokes, px."""
+    import cv2
+    rh, rw = under.shape[:2]
     deep = cv2.distanceTransform((mask > 127).astype(np.uint8), cv2.DIST_L2, 5)
     deep = cv2.resize(deep, (rw, rh), interpolation=cv2.INTER_AREA) / k
     a = cv2.resize(mask, (rw, rh), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
@@ -153,5 +161,4 @@ def draw(img: np.ndarray, u: float, x: float = .5, y: float = .5) -> np.ndarray:
     drop = cv2.warpAffine(drop, np.float32([[1, 0, 0], [0, 1, thick * .22]]), (rw, rh), borderMode=cv2.BORDER_REPLICATE)
     base = under * (1 - .34 * shown * drop)[..., None]
     a = (a * shown)[..., None]
-    out[y0:y1, x0:x1] = np.clip(base * (1 - a) + glass * a + .5, 0, 255).astype(np.uint8)
-    return out
+    return np.clip(base * (1 - a) + glass * a + .5, 0, 255).astype(np.uint8)
