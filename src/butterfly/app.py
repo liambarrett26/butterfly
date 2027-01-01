@@ -208,10 +208,12 @@ class Studio:
         by_name = {c.path.name: c for c in self.clips}
         for c in p.cuts:
             if c.id in todo or not c.grade:
-                roll, turn, vol = c.roll, c.turn, c.volume
+                roll, turn, vol, auto = c.roll, c.turn, c.volume, bool(c.sway)
                 director.finish(c, by_name.get(c.source), p, self.models[3] if self.models else None)
                 if c.id in todo and not todo[c.id]:      # a trim keeps hand-set levels
-                    c.roll, c.turn, c.volume = roll, turn, vol
+                    c.volume = vol
+                    if not auto:
+                        c.roll, c.turn, c.sway = roll, turn, []
                 with self.lock:
                     if p is self.project:            # else a newer edit still needs it
                         self.stale.pop(c.id, None)
