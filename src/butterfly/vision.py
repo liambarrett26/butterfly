@@ -188,15 +188,20 @@ class ClipScorer:
 
 # ------------------------------------------------------------------ per clip
 
-def analyse_vision(path: Path, scorer: ClipScorer | None, people=None) -> dict:
+def analyse_vision(path: Path, scorer: ClipScorer | None, people=None, flipped: np.ndarray | None = None) -> dict:
     """One decode at FLOW_FPS: optical flow on every frame, metrics and CLIP on every k-th (VISION_FPS).
 
+    flipped: per DT step, whether the camera was upside down; those frames are judged the right way up.
     -> {'t': times, metric: array, 'embedding': [N, D], 'flow_t': times, 'camera_shake', 'subject_motion'}
     """
     src = proxy_for(path) or path
     k = max(int(round(C.FLOW_FPS / C.VISION_FPS)), 1)
     parts, flows, flow_t, prev, prev_small, idx = [], [], [], None, None, 0
     for times, frames in iter_frames(src, C.VISION_FPS * k, C.VISION_WIDTH, C.CLIP_BATCH * k):
+        if flipped is not None and len(flipped):
+            over = flipped[np.minimum((times / C.DT).astype(int), len(flipped) - 1)]
+            if over.any():
+                frames = np.where(over[:, None, None, None], frames[:, ::-1, ::-1], frames)
         fl, prev_small = flow_pairs(frames, prev_small)
         flows.append(fl)
         flow_t.append(times)

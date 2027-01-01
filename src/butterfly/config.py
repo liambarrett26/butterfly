@@ -1,7 +1,7 @@
 """All tunable settings live here."""
 
 DT = 0.1                 # analysis timeline resolution (s)
-CACHE_VERSION = 12        # bump to invalidate cached analyses
+CACHE_VERSION = 13        # bump to invalidate cached analyses
 OUTPUT_DIR = ".butterfly"  # Butterfly's folder inside the footage folder: cache/ and report/
 PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HEIC needs the photos extra
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
@@ -157,8 +157,10 @@ SLOWMO_MIN_FPS = 100     # clips shot at this frame rate or faster can play slow
 SLOWMO_SPEED = 0.5       # …at this speed (0.5 = half; atempo needs >= 0.5)…
 SLOWMO_MAX_CUTS = 2      # …for at most this many of the reel's best cuts
 
-LEVEL_MIN_DEG = 1.5      # horizon levelling: tilts smaller than this are left alone…
-LEVEL_MAX_DEG = 14.0     # …and bigger ones are treated as deliberate
+LEVEL_MIN_DEG = 1.0      # horizon levelling: cuts that never tilt more than this are left alone…
+LEVEL_MAX_DEG = 12.0     # …at most this much is corrected (more would crop too far)…
+LEVEL_OFF_DEG = (25.0, 45.0)   # …and it fades out over these tilts: those are deliberate, or a tumble
+LEVEL_SMOOTH_S = 0.35    # how closely the correction follows the camera
 LEVEL_SIGN = 1.0         # direction that levels the picture for GoPro's GRAV axes
 
 TITLE_DIM = 0.45         # day title cards: brightness of the blurred background frame

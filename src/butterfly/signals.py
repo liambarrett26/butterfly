@@ -71,11 +71,18 @@ def telemetry_features(tel: dict, n: int) -> tuple[dict, dict]:
         t, gv = tel["grav"]
         norm = np.linalg.norm(gv, axis=1, keepdims=True)
         gv = gv / np.where(norm > 0, norm, 1)
-        ref = np.median(gv, axis=0)
+        up = gv * np.where(gv[:, 1:2] < 0, [[-1, -1, 1]], [[1, 1, 1]])   # a camera held steadily upside down isn't tumbling
+        ref = np.median(up, axis=0)
         ref /= np.linalg.norm(ref) or 1
-        ang = np.degrees(np.arccos(np.clip(gv @ ref, -1, 1)))
+        ang = np.degrees(np.arccos(np.clip(up @ ref, -1, 1)))
         f["tumble"] = bin_mean(t, ang, n)
-        f["grav_x"], f["grav_y"] = bin_mean(t, gv[:, 0], n), bin_mean(t, gv[:, 1], n)   # picture's down direction: levels the horizon
+        x, y = gv[:, 0], gv[:, 1]
+        if "steady" in tel:                                      # HyperSmooth already turned the picture: take that off
+            ts, qs = tel["steady"]
+            # measured against the picture's own rotation (feature tracking, 303 frame pairs): 0.98 × gravity − 1.02 × IORI z
+            z = 2 * np.arcsin(np.clip(np.interp(t, ts, qs[:, 3] * np.sign(np.where(qs[:, 0] == 0, 1, qs[:, 0]))), -1, 1))
+            x, y = x * np.cos(z) - y * np.sin(z), y * np.cos(z) + x * np.sin(z)
+        f["grav_x"], f["grav_y"] = bin_mean(t, x, n), bin_mean(t, y, n)   # the picture's down direction: levels the horizon
 
     if "speed" in tel:
         t, v = tel["speed"]
@@ -88,6 +95,13 @@ def telemetry_features(tel: dict, n: int) -> tuple[dict, dict]:
         f["wet"] = wet.astype(float)
         ev["water_entries"] = [float(i * DT) for i in np.flatnonzero(np.diff(wet.astype(int)) == 1) + 1]
     return f, ev
+
+
+def upside_down(f: dict) -> np.ndarray | None:
+    """Per DT step: is the picture upside down? Ignores moments shorter than 1 s."""
+    if "grav_y" not in f:
+        return None
+    return median_filter((f["grav_y"] < -.6).astype(np.uint8), size=int(2 / DT) | 1, mode="nearest") > 0
 
 
 def audio_features(path: Path, n: int) -> dict:
