@@ -124,6 +124,15 @@ class Frames:
             k = min(roll_zoom(c, self.w, self.h, w, h), sw / self.w)
             if k > 1.04:
                 self.w, self.h = round(self.w * k / 2) * 2, round(self.h * k / 2) * 2
+        self.x0, full = 0, self.w                # a vertical reel shows a third of each frame: only fetch that
+        if self.mode == "fill" and self.w > w * 1.3 and min(w, h) >= 1000:
+            edges = []
+            for t in np.append(np.arange(n0, n1, 3), n1) / FPS:
+                s, roll, cx, _ = camera(c, self.w, self.h, t, 0.0, w, h)
+                half = (w * math.cos(math.radians(roll)) + h * abs(math.sin(math.radians(roll)))) / s / 2 + 8
+                edges += [cx - half, cx + half]
+            self.x0 = max(int(min(edges)) // 2 * 2, 0)
+            self.w = min(math.ceil(max(edges) / 2) * 2, full) - self.x0
         src = source_times(c, np.arange(n0, n1) / FPS)
         src = np.clip(src, 0, max(i["dur"] - .05, 0))
         slow = float(speed_at(c, np.arange(n0, n1) / FPS).min())
@@ -131,15 +140,16 @@ class Frames:
         t0 = max(float(src[0]) - .02, 0)
         self.index = np.maximum(np.round((src - t0) * self.rate), 0).astype(int)
         self.need = int(self.index[-1]) + 1
-        key = (str(path), round(t0, 3), self.rate, self.w, self.h, c.turn, str(sorted(c.grade.items())) if p.auto_colour else "",
+        key = (str(path), round(t0, 3), self.rate, self.x0, self.w, self.h, c.turn, str(sorted(c.grade.items())) if p.auto_colour else "",
                p.look, round(p.look_amount, 3))
         self.cache, self.key = cache, key
+        self.strip = (self.x0, full) if self.w < full else None
         self.store = cache.get(key, self.need) if cache is not None else None
         self.filling: list | None = [] if cache is not None and self.store is None else None
         if self.store is None:
             turn = {0: "", 1: "transpose=1,", 2: "hflip,vflip,", 3: "transpose=2,"}[c.turn]
-            vf = (f"fps={self.rate},{turn}" + to_reel(i["colour"], self.w, self.h, luts)
-                  + f",scale={self.w}:{self.h}:flags=bicubic,setsar=1,{grade}")
+            vf = (f"fps={self.rate},{turn}" + to_reel(i["colour"], full, self.h, luts)
+                  + f",scale={full}:{self.h}:flags=bicubic,setsar=1" + (f",crop={self.w}:{self.h}:{self.x0}:0" if self.w < full else "") + f",{grade}")
             cmd = ["ffmpeg", "-v", "error"] + (["-hwaccel", "videotoolbox"] if platform.system() == "Darwin" else [])
             cmd += ["-ss", f"{t0:.4f}", "-i", str(path), "-map", "0:v:0", "-frames:v", str(self.need + (SPARE if self.filling is not None else 0)), "-vf", vf,
                     "-f", "rawvideo", "-"]
@@ -154,6 +164,7 @@ class Frames:
         if self.c.turn:
             im = im.transpose({1: Image.Transpose.ROTATE_270, 2: Image.Transpose.ROTATE_180, 3: Image.Transpose.ROTATE_90}[self.c.turn])
         self.mode, self.w, self.h = placement(self.c, *im.size, w, h)
+        self.strip = None
         k = 1.12 if self.mode == "fill" else 1.0                       # a little spare resolution for the slow zoom
         im = im.resize((round(self.w * k), round(self.h * k)), Image.Resampling.LANCZOS)
         r = subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{im.width}x{im.height}", "-i", "-",
@@ -299,8 +310,10 @@ def matrix(s: float, roll: float, cx: float, cy: float, w: int, h: int) -> np.nd
     return np.array([[ca, -sa, w / 2 - ca * cx + sa * cy], [sa, ca, h / 2 - sa * cx - ca * cy]], np.float32)
 
 
-def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: int) -> np.ndarray:
-    """Place a decoded frame on the w×h canvas: crop or surround, level, slow move and beat kick."""
+def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: int, strip: tuple[int, int] | None = None) -> np.ndarray:
+    """Place a decoded frame on the w×h canvas: crop or surround, level, slow move and beat kick.
+
+    strip: (left edge, full width) when img is only an upright strip of the frame."""
     import cv2
     ih, iw = img.shape[:2]
     if mode == "fit":
@@ -319,9 +332,11 @@ def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: 
         x1, y1 = (w - fg.shape[1]) // 2, (h - fg.shape[0]) // 2
         bg[y1:y1 + fg.shape[0], x1:x1 + fg.shape[1]] = fg
         return bg
+    left, iw = strip or (0, iw)
     s, roll, cx, cy = camera(c, iw, ih, t, kick, w, h)
+    cx -= left
     if not roll and abs(s - 1) < 1e-4:
-        x0, y0 = int(round(cx - w / 2)), int(round(cy - h / 2))
+        x0, y0 = max(int(round(cx - w / 2)), 0), int(round(cy - h / 2))
         out = img[y0:y0 + h, x0:x0 + w]
         if out.shape[:2] == (h, w):
             return out
@@ -699,10 +714,10 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
         def compose(n, i, img, other, prog):
             c = p.cuts[i]
             t = (n - starts[i]) / FPS
-            x = layer(img, c, live_mode[i], t, kicks[n], w, h)
+            x = layer(img, c, live_mode[i], t, kicks[n], w, h, strips[i])
             if other is not None:
                 j = i - 1
-                y = layer(other, p.cuts[j], live_mode[j], (n - starts[j]) / FPS, kicks[n], w, h)
+                y = layer(other, p.cuts[j], live_mode[j], (n - starts[j]) / FPS, kicks[n], w, h, strips[j])
                 x = transition(y, x, prog, c.transition)
             for j in ((i - 1, i) if other is not None else (i,)):
                 if caps[j] is not None:
@@ -715,6 +730,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             return np.ascontiguousarray(x).tobytes()
 
         live_mode: dict[int, str] = {}
+        strips: dict[int, tuple[int, int] | None] = {}
         pending: list = []
         try:
             nxt = next(todo, None)
@@ -724,7 +740,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
                     raise Cancelled
                 while nxt is not None and (len(live) < 3 or starts[nxt] - half[nxt] <= n):    # keep two cuts warming up
                     open_cut(nxt)
-                    live_mode[nxt] = live[nxt][0].mode
+                    live_mode[nxt], strips[nxt] = live[nxt][0].mode, live[nxt][0].strip
                     nxt = next(todo, None)
                 while i + 1 < len(p.cuts) and n >= starts[i + 1] - half[i + 1]:
                     i += 1

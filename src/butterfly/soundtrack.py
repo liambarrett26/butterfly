@@ -418,7 +418,7 @@ def loudness(x: np.ndarray) -> float:
     return float(db(p.mean()))
 
 
-def master(x: np.ndarray, target: float = -14.0, ceiling: float = -2.0) -> np.ndarray:
+def master(x: np.ndarray, target: float = -14.0, ceiling: float = -2.5) -> np.ndarray:
     """Bring a mix to streaming loudness with a true-peak limiter (4x oversampled, looks 5 ms ahead), so nothing
     clips. ceiling is in dBTP, with room for what AAC adds. Quiet recordings are raised by 12 dB at most."""
     from scipy.ndimage import maximum_filter1d, uniform_filter1d
