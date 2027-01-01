@@ -34,6 +34,7 @@ STYLES = {
     "clean": {"label": "Clean", "about": "Straight cuts, true colours", "look": "natural", "vibe": "sunny", "font": "Poppins-SemiBold.ttf",
               "big": ("cut",), "small": ("cut",), "pace": 1.0, "punch": 0.0, "ramps": 0.0},
 }
+LETTERING = {"auto": "", "modern": "Poppins-SemiBold.ttf", "bold": "BebasNeue-Regular.ttf", "elegant": "DMSerifDisplay-Regular.ttf", "glass": "Poppins-SemiBold.ttf"}
 
 
 def new_id() -> str:
@@ -82,6 +83,9 @@ class Project:
     clip_audio: float = 0.35            # level of the clips' own sound under music
     ending: bool = True                 # fade out at the end
     logo: bool = True                   # the glass butterfly over the closing shot
+    gauge: str = "off"                  # off | speed | full: read from the camera's GPS
+    units: str = "metric"               # metric | imperial
+    lettering: str = "auto"             # title font: auto = the style's
     punch: float = 0.0                  # zoom kick on strong beats (0 = none)
     version: int = 1
 
@@ -116,7 +120,8 @@ class Project:
         p.music.update({k: _coerce(m[k], p.music[k], k) for k in p.music if k in m})
         if p.music["mode"] not in ("original", "file", "none"):
             raise ValueError(f"unknown music mode {p.music['mode']!r}")
-        for name, allowed in (("style", STYLES), ("look", LOOKS), ("aspect", ASPECTS)):
+        for name, allowed in (("style", STYLES), ("look", LOOKS), ("aspect", ASPECTS), ("gauge", ("off", "speed", "full")), ("units", ("metric", "imperial")),
+                              ("lettering", LETTERING)):
             if getattr(p, name) not in allowed:
                 raise ValueError(f"unknown {name} {getattr(p, name)!r}")
         p.length = min(max(p.length, 3.0), 600.0)

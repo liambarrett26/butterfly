@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 
 STREAMS = ["ACCL", "GYRO", "GRAV", "IORI", "GPS9", "GPS5", "MWET"]
+# telemetrik 0.1.0 divides every GPS5 column by the first column's scale (1e7): height and speed need 1e3
+GPS5_FIX = np.array([1, 1, 1e4, 1e4])
 GPS9_SCALES = np.array([1e7, 1e7, 1e3, 1e3, 1e2, 1, 1e3, 1e2, 1])
 
 
@@ -38,6 +40,44 @@ def _extract(path: Path) -> dict:
         return out
 
 
+def _gps(streams: dict) -> tuple[np.ndarray, np.ndarray] | None:
+    """-> (times, [[latitude, longitude, height m, speed m/s]]) where the camera had a 3D fix, glitches dropped."""
+    t, v = [], []
+    if "GPS9" in streams:
+        s = streams["GPS9"]
+        for at, raw in zip(_times(s), _values(s)):
+            if isinstance(raw, (bytes, bytearray)):
+                for off in range(0, len(raw) - 31, 32):
+                    rec = np.array(struct.unpack(">7i2H", bytes(raw[off:off + 32])), float) / GPS9_SCALES
+                    if rec[8] >= 3:
+                        t.append(at)
+                        v.append(rec[:4])
+    elif "GPS5" in streams:
+        s = streams["GPS5"]
+        for at, raw in zip(_times(s), _values(s)):
+            if len(raw) >= 7 and raw[5] >= 3:
+                t.append(at)
+                v.append(np.array(raw[:4], float) * GPS5_FIX)
+    if len(t) < 2:
+        return None
+    t, v = np.array(t), np.array(v)
+    ok = v[:, 3] < 70
+    return (t[ok], v[ok]) if ok.sum() >= 2 else None
+
+
+def load_gps(path: Path) -> tuple[np.ndarray, np.ndarray] | None:
+    """Just the position track of a clip (see _gps)."""
+    from telemetrik import extract_all_telemetry
+    for key in ("GPS9", "GPS5"):
+        try:
+            d = extract_all_telemetry(str(path), streams=[key])
+        except Exception:                                # noqa: BLE001 - no such stream
+            continue
+        if key in d:
+            return _gps(d)
+    return None
+
+
 def load_telemetry(path: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """Return {name: (t_seconds, values)} with values as float arrays.
 
@@ -54,26 +94,9 @@ def load_telemetry(path: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
             except (ValueError, TypeError):
                 pass
 
-    t_gps, v_gps = [], []
-    if "GPS9" in streams:
-        s = streams["GPS9"]
-        for t, v in zip(_times(s), _values(s)):
-            if isinstance(v, (bytes, bytearray)):
-                for off in range(0, len(v) - 31, 32):
-                    rec = np.array(struct.unpack(">7i2H", bytes(v[off:off + 32])), float) / GPS9_SCALES
-                    if rec[8] >= 3:
-                        t_gps.append(t)
-                        v_gps.append(rec[3])
-    elif "GPS5" in streams:
-        s = streams["GPS5"]
-        for t, v in zip(_times(s), _values(s)):
-            if len(v) >= 7 and v[5] >= 3:
-                t_gps.append(t)
-                v_gps.append(v[3])
-    if len(t_gps) >= 2:
-        tg, vg = np.array(t_gps), np.array(v_gps)
-        ok = vg < 70  # drop GPS glitches
-        out["speed"] = (tg[ok], vg[ok])
+    gps = _gps(streams)
+    if gps is not None:
+        out["speed"] = (gps[0], gps[1][:, 3])
 
     if "MWET" in streams:
         s = streams["MWET"]

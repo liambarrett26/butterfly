@@ -24,9 +24,9 @@ import numpy as np
 
 from . import soundtrack as S
 from .colour import ENCODER_TAGS, EXACT, HDR_TRANSFERS, photo_to_srgb, probe_colour, to_reel, write_lut
-from . import logo
+from . import journey, logo
 from .looks import write_cube
-from .project import FPS, STYLES, Cut, Project
+from .project import FPS, LETTERING, STYLES, Cut, Project
 from .vision import display_size
 
 ASSETS = Path(__file__).parent / "assets"
@@ -463,7 +463,7 @@ def _has_glyphs(text: str) -> bool:
 
 
 @lru_cache(maxsize=64)
-def words(text: str, sub: str, font: str, w: int, h: int, small: bool) -> tuple[np.ndarray, np.ndarray, int, int] | None:
+def words(text: str, sub: str, font: str, w: int, h: int, small: bool, heavy: bool = False) -> tuple[np.ndarray, np.ndarray, int, int] | None:
     """Rendered text -> (BGR block, alpha 0..1 block, x, y). Big and centred, or a small caption."""
     from PIL import Image, ImageDraw, ImageFilter
     if not text and not sub:
@@ -471,6 +471,7 @@ def words(text: str, sub: str, font: str, w: int, h: int, small: bool) -> tuple[
     short = min(w, h)
     caps = font.startswith("Bebas")
     size = int(short * (.055 if small else (.17 if caps else .125)))
+    size = int(size * 1.2) if heavy else size
     lines = [x for x in (text.upper() if caps else text).split("\n") if x]
     def face(name, px):
         if _has_glyphs(text + sub):
@@ -505,7 +506,7 @@ def words(text: str, sub: str, font: str, w: int, h: int, small: bool) -> tuple[
     block = lh * len(rows) + (int(short * .065) if sub else 0)
     y = h - int(short * .09) - block if small else (h - block) // 2
     for r in rows:
-        d.text((w / 2, y + lh / 2), r, font=f, fill=255, anchor="mm")
+        d.text((w / 2, y + lh / 2), r, font=f, fill=255, anchor="mm", stroke_width=round(size * .022) if heavy else 0, stroke_fill=255)
         y += lh
     if sub:
         gap = short * .0075                                       # letter-spaced line under the title
@@ -529,6 +530,37 @@ def words(text: str, sub: str, font: str, w: int, h: int, small: bool) -> tuple[
     alpha = np.clip(glyph + (1 - glyph) * np.clip(shade * 1.1, 0, .5), 0, 1)
     colour = np.where(alpha > 0, glyph / np.maximum(alpha, 1e-6), 0)[..., None] * 255
     return np.repeat(colour, 3, 2).astype(np.float32), alpha.astype(np.float32), x0, y0
+
+
+def draw_glass(img: np.ndarray, block, t: float, dur: float) -> np.ndarray:
+    """A title cast in the same clear glass as the closing mark; the line below it stays plain."""
+    import cv2
+    if block is None or not 0 <= t <= dur:
+        return img
+    k = float(ease(min(t / .6, (dur - t) / .45, 1.0)))
+    if k <= .002:
+        return img
+    col, a, x, y = block
+    h, w = a.shape
+    shape = (np.clip(col[..., 0] / 255 * a, 0, 1) * 255).astype(np.uint8)
+    rows = np.flatnonzero(shape.max(1) > 40)
+    gaps = np.flatnonzero(np.diff(rows) > 1)                           # the last line is the small one, when there is one
+    thick = min(img.shape[:2]) * .03
+    cut = h
+    if len(gaps) and rows[-1] - rows[gaps[-1] + 1] < .5 * (rows[gaps[0]] - rows[0]):
+        cut = int(rows[gaps[-1]] + rows[gaps[-1] + 1]) // 2
+    y = min(y + int((1 - float(ease(min(t / .7, 1)))) * img.shape[0] * .022), img.shape[0] - h)
+    out = cv2.convertScaleAbs(img, alpha=1 - .14 * k)
+    roi = out[y:y + cut, x:x + w].astype(np.float32)
+    big = cv2.resize(shape[:cut], None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    roi = logo.glass(roi, big, thick, k, 2).astype(np.float32)
+    body = (shape[:cut].astype(np.float32) / 255 * .34 * k)[..., None]  # a breath of white, so words read on any picture
+    out[y:y + cut, x:x + w] = (roi + (255 - roi) * body + .5).astype(np.uint8)
+    if cut < h:
+        al = (a[cut:] * k)[..., None]
+        low = out[y + cut:y + h, x:x + w].astype(np.float32)
+        out[y + cut:y + h, x:x + w] = (low * (1 - al) + col[cut:] * al + .5).astype(np.uint8)
+    return out
 
 
 def draw(img: np.ndarray, block, t: float, dur: float) -> np.ndarray:
@@ -683,8 +715,8 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
     progress = progress or (lambda share, msg: None)
     w, h = p.size(res)
     starts, total = frame_plan(p)
-    font = STYLES[p.style]["font"]
-    title = words(p.title, p.subtitle, font, w, h, False) if p.title or p.subtitle else None
+    font = LETTERING[p.lettering] or STYLES[p.style]["font"]
+    title = words(p.title, p.subtitle, font, w, h, False, p.lettering == "glass") if p.title or p.subtitle else None
     title_s = min(TITLE_S, total / FPS)
     if len(p.cuts) > 1 and p.cuts[0].dur >= 1.6:                 # the title belongs to the opening shot: gone before the first join
         title_s = min(title_s, p.cuts[0].dur - p.cuts[1].tdur / 2 - .2)
@@ -753,6 +785,8 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
         logo_n = min(int(logo.SECONDS * FPS), last) if p.logo and last >= LOGO_MIN_S * FPS else 0
         fade_n = int(min(.6 if logo_n else 1.0, total / FPS / 6) * FPS) if p.ending else 0
 
+        dials = journey.readings(p, folder, starts, total, FPS, total - logo_n - 8 if logo_n else total)
+
         def compose(n, i, img, other, prog):
             c = p.cuts[i]
             t = (n - starts[i]) / FPS
@@ -765,7 +799,9 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
                 if caps[j] is not None:
                     d = p.cuts[j].dur
                     x = draw(x, caps[j], (n - starts[j]) / FPS, min(d, 4.0))
-            x = draw(x, title, n / FPS - .15, title_s)
+            if dials is not None:
+                x = journey.draw(x, dials, n, p.gauge, p.units)
+            x = (draw_glass if p.lettering == "glass" else draw)(x, title, n / FPS - .15, title_s)
             if logo_n and n >= total - logo_n:
                 x = logo.draw(x, (n - total + logo_n) / logo_n, *p.cuts[-1].mark)
             if fade_n and n >= total - fade_n:
@@ -862,11 +898,12 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             shown = [i - 1, i] if half[i] else [i]
             cuts = [{k: v for k, v in vars(p.cuts[j]).items() if k not in ("id", "why", "score", "locked", "volume")} for j in shown]
             files = [(folder / p.cuts[j].source).stat().st_mtime_ns for j in shown]
-            over = (p.title, p.subtitle, font, title_s, lo) if title is not None and lo <= (title_s + .2) * FPS else None
+            over = (p.title, p.subtitle, font, p.lettering == "glass", title_s, lo) if title is not None and lo <= (title_s + .2) * FPS else None
             end = (total - lo, fade_n) if fade_n and hi > total - fade_n else None
             mark = (total - lo, logo_n) if logo_n and hi > total - logo_n else None
             return repr((str(folder), w, h, p.look, p.look_amount, p.auto_colour, font, half[i], [starts[j] - lo for j in shown], hi - lo, cuts, files, over, end, mark,
-                         [round(float(k), 4) for k in kicks[lo:hi]]))
+                         [round(float(k), 4) for k in kicks[lo:hi]],
+                         (p.gauge, p.units, dials["top"], dials["seen"][lo:hi].round(3).tobytes(), dials["speed"][lo:hi].round(3).tobytes()) if dials is not None else None))
 
         try:
             if pieces:
@@ -908,6 +945,34 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             raise RuntimeError(f"joining sound and picture failed: {r.stderr[-800:]}")
         part.replace(out)
     progress(1.0, "Done")
+    return out
+
+
+def render_still(p: Project, t: float, out: Path, res: int = 2160) -> Path:
+    """The picture at t seconds into the reel as a photo: graded, levelled and framed, without words, gauges or logo."""
+    from PIL import Image
+    folder, (w, h) = Path(p.folder).expanduser(), p.size(res)
+    starts, total = frame_plan(p)
+    n = min(max(int(t * FPS), 0), total - 1)
+    i = max(k for k, s in enumerate(starts) if s <= n)
+    c = p.cuts[i]
+    if not (folder / c.source).is_file():
+        raise FileNotFoundError(f"{c.source} is no longer in {folder}")
+    with tempfile.TemporaryDirectory(prefix="butterfly_") as td:
+        tmp = Path(td)
+        luts = {}
+        if c.kind == "video":
+            curve = info_of(folder / c.source)["colour"]["transfer"]
+            if curve in HDR_TRANSFERS:
+                luts[curve] = write_lut(tmp / f"{curve}.cube", curve)
+        k = n - starts[i]
+        fr = Frames(c, folder / c.source, p, k, k + 1, w, h, tmp, luts)
+        try:
+            x = layer(fr.get(0), c, fr.mode, k / FPS, 0.0, w, h, fr.strip)
+        finally:
+            fr.close()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(x[:, :, ::-1]).save(out, quality=95, subsampling=0)
     return out
 
 

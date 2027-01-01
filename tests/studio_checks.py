@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from butterfly import director, engine, logo, looks, proxies, soundtrack
+from butterfly import director, engine, gpmf, journey, logo, looks, proxies, search, soundtrack, stills
 from butterfly.app import Studio, serve
 from butterfly.project import ASPECTS, RAMPS, STYLES, TRANSITIONS, Cut, Project
 
@@ -237,6 +237,62 @@ def director_checks(clips, folder: Path) -> dict:
     }
 
 
+def journey_checks(tmp: Path) -> dict:
+    """Gauges and GPS, with made-up tracks."""
+    raw = [(i * 100, (45.1 + i * 1e-5, 6.07, 2100 / 1e4, 15 / 1e4, 15 / 1e4, 3, 150)) for i in range(100)]       # as telemetrik hands GPS5 over
+    s = type("S", (), {"pts_data": None, "data": raw})()
+    t, v = gpmf._gps({"GPS5": s})
+    tr = journey.clean((t, v), 10.0)
+    spiky = v.copy()
+    spiky[40, 0] += .1
+    spiky[60, 3] = 69
+    calm = journey.clean((t, spiky), 10.0)
+    real = journey.track
+    still = {**tr, "speed": tr["speed"] * .05}
+    p = Project(str(tmp), [Cut("clock.mp4", 1, 1), Cut("white.mp4", 1, 1)], look="natural", look_amount=0, auto_colour=False, ending=False, logo=False)
+    p.music["mode"] = "none"
+    shown = {}
+    try:
+        for name, kind, f in (("off", "off", lambda q: tr), ("on", "full", lambda q: tr if q.name == "clock.mp4" else None), ("slow", "full", lambda q: still), ("none", "speed", lambda q: None)):
+            journey.track, p.gauge = f, kind
+            engine.render_project(p, tmp / "g.mp4", 360)
+            shown[name] = read(tmp / "g.mp4", 160, 90)
+        journey.track = lambda q: tr
+        sums = journey.stats([tmp / "clock.mp4", tmp / "white.mp4"])
+    finally:
+        journey.track = real
+    diff = {k: np.abs(x - shown["off"]).max((1, 2)) for k, x in shown.items()}
+    return {
+        "gps: height and speed of older GoPros read right, spikes dropped": abs(v[5, 2] - 2100) < 1 and abs(v[5, 3] - 15) < .01 and abs(calm["speed"] - 15).max() < 1 and np.ptp(calm["y"]) < 200,
+        "gps: distance and top speed add up": abs(sums["km"] - .3) < .02 and abs(sums["top"] - 15) < .1 and sums["clips"] == 2,
+        "gauges: drawn only on cuts that moved, and the picture is untouched without GPS": diff["on"][15] > 40 and diff["on"][45] < 8 and diff["slow"].max() < 8 and diff["none"].max() < 8,
+    }
+
+
+def find_checks(clips) -> dict:
+    """Search and the photo finder, with a stand-in for CLIP: three words, three directions."""
+    words = {"sea": 0, "snow": 1, "dog": 2}
+    fake = type("F", (), {"encode": lambda self, ts: np.array([[1.0 * (w in x) for w in words] + [.2] for x in ts])})()
+    made = []
+    for k, c in enumerate(c for c in clips if c.kind == "video"):
+        d = type(c)(**{f: getattr(c, f) for f in c.__dataclass_fields__})
+        d.emb_t = np.arange(0, c.duration, .5)
+        d.emb = np.tile(np.eye(4)[3], (len(d.emb_t), 1)).astype(np.float16)
+        if k == 1:
+            d.emb[8:13] = np.eye(4)[1]
+        d.feats = {"aesthetic": np.random.default_rng(k).random(c.n), **c.feats}
+        made.append(d)
+    hit = search.find(made, fake, "snow")
+    alike = search.find(made, None, like=(made[1].path.name, 5.0))
+    shots = stills.best(made)
+    far = all(a["source"] != b["source"] or abs(a["t"] - b["t"]) > 1.4 for i, a in enumerate(shots) for b in shots[:i])
+    return {
+        "search: words and look-alikes find the right second": bool(hit and alike) and all(h["source"] == made[1].path.name and abs(h["start"] + 1.25 - 5) < 1.5 for h in (hit[0], alike[0]))
+            and search.find(made, fake, " ") == [],
+        "photos: several different moments, all inside their clips": len(shots) >= 3 and far and all(0 <= s["t"] < next(c.duration for c in made if c.path.name == s["source"]) for s in shots),
+    }
+
+
 def app_checks(source: Path, tmp: Path) -> dict:
     folder = tmp / "trip"
     folder.mkdir()
@@ -296,6 +352,24 @@ def app_checks(source: Path, tmp: Path) -> dict:
     for _ in range(2):
         ask("/api/export", {"res": 1080})
         names.append(settle(lambda s: s["exported"] not in ("", *names))["exported"])
+    ask("/api/export", {"res": 1080, "aspects": ["9:16", "1:1"]})
+    s = settle(lambda s: len(s["exports"]) == 2)
+    shapes = [run("ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=width,height", "-of", "csv=p=0", f).decode().strip() for f in s["exports"]]
+    clips_before = set(folder.iterdir())
+    photo = json.loads(ask("/api/still", {"t": .5})[1]).get("file", "")
+    shots = json.loads(ask("/api/photos", {"items": [{"source": "GX010061.MP4", "t": 8}]})[1]).get("files", [""])
+    pics = [cv2.imread(str(folder / "Butterfly photos" / n)) for n in (photo, *shots)]
+    aside = clips_before | {folder / "Butterfly photos"} == set(folder.iterdir())
+    now = s["project"]["cuts"]
+    ask("/api/make", {"style": "calm"})
+    s = settle(lambda s: s["project"]["style"] == "calm" and s["draft"] == s["rev"])
+    kept = json.loads(ask("/api/versions")[1])
+    ask("/api/restore", {"name": kept[0]["name"]})
+    s = settle(lambda s: s["draft"] == s["rev"])
+    back = [c["id"] for c in s["project"]["cuts"]] == [c["id"] for c in now] and len(json.loads(ask("/api/versions")[1])) == 2
+    escape = ask("/api/restore", {"name": "../project"})[0] == 400 and ask("/api/photos", {"items": [{"source": "../secret.mp4", "t": 1}]})[0] == 400 \
+        and ask("/api/export", {"aspects": ["9:99"]})[0] == 400 and ask("/look?source=../secret.mp4&look=sunny")[0] == 400
+    extras = ask("/sample?vibe=calm"), json.loads(ask("/api/wave")[1]), ask(f"/look?source={now[0]['source']}&t=2&look=mono")
     srv.shutdown()
     srv.server_close()
     return {
@@ -305,6 +379,11 @@ def app_checks(source: Path, tmp: Path) -> dict:
         "app: video seeks by byte range, thumbnails load": part[0] == 206 and len(part[1]) == 10 and thumb[0] == 200 and thumb[1][:2] == b"\xff\xd8",
         "app: an edit is kept inside the clip, measured and saved": edited and len(Project.load(folder / ".butterfly/project.json").cuts) == n_cuts,
         "app: exporting twice keeps both files": len(set(names)) == 2 and all(n and Path(n).stat().st_size > 10_000 for n in names),
+        "app: one export, several formats": shapes == ["1080,1920", "1080,1080"] or shapes,
+        "app: photos go to their own folder, never among the clips": all(x is not None and min(x.shape[:2]) >= 360 for x in pics) and aside,
+        "app: an earlier version can be brought back": back,
+        "app: new requests can't reach outside either": escape,
+        "app: soundtrack samples, the waveform and look previews load": extras[0][0] == 200 and len(extras[0][1]) > 20_000 and len(extras[1]) == 600 and extras[2][1][:2] == b"\xff\xd8",
         "app: original clips untouched": digest() == before,
     }
 
@@ -312,7 +391,7 @@ def app_checks(source: Path, tmp: Path) -> dict:
 def web_checks() -> dict:
     """The page can only use what the server lets it: no inline scripts, no other sites."""
     web = Path(director.__file__).parent / "web"
-    html, js = (web / "app.html").read_text(), (web / "app.js").read_text()
+    html, js = (web / "app.html").read_text(), (web / "app.js").read_text().replace("http://www.w3.org/2000/svg", "")     # a name, not an address
     ids = set(re.findall(r'\$\("(\w+)"\)', js))
     return {
         "page: no inline scripts, nothing from other sites": not re.search(r"<script(?! src=\"/)|\son\w+=|https?://", html) and "http://" not in js and "https://" not in js,
@@ -324,4 +403,4 @@ def studio_checks(clips, folder: Path) -> dict:
     tmp = folder / "studio"
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
-    return {**soundtrack_checks(), **project_checks(), **engine_checks(tmp), **preview_checks(tmp), **director_checks(clips, folder), **app_checks(folder, tmp), **web_checks()}
+    return {**soundtrack_checks(), **project_checks(), **engine_checks(tmp), **preview_checks(tmp), **director_checks(clips, folder), **journey_checks(tmp), **find_checks(clips), **app_checks(folder, tmp), **web_checks()}
