@@ -49,7 +49,7 @@ def iter_frames(path: Path, fps: float, width: int, batch: int):
     w0, h0 = display_size(path)
     h = max(2, int(round(width * h0 / w0 / 2)) * 2)
     cmd = ["ffmpeg", "-v", "error"]
-    if platform.system() == "Darwin":
+    if platform.system() == "Darwin" and w0 * h0 > 1920 * 1088:      # up to 1080p the processor cores are quicker
         cmd += ["-hwaccel", "videotoolbox"]
     cmd += ["-i", str(path), "-map", "0:v:0", "-vf", f"fps={fps},scale={width}:{h}",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
