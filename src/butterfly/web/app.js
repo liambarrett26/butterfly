@@ -377,7 +377,7 @@ $("export").onclick = () => {
   d.showModal();
 };
 let exporting = false;
-const open_ = attempt(async folder => { await api("/api/open", {folder}); P = null; undo = []; redo = []; sel = null; localRev = -1; shownDraft = -1; opening = true; await tick(); });
+const open_ = attempt(async folder => { homeOpen = false; await api("/api/open", {folder}); P = null; undo = []; redo = []; sel = null; localRev = -1; shownDraft = -1; opening = true; await tick(); });
 let opening = false;
 $("choose").onclick = attempt(async () => { const r = await api("/api/choose", {what: "folder"}); if (r.path) open_(r.path); });
 $("openForm").onsubmit = e => { e.preventDefault(); if ($("path").value.trim()) open_($("path").value.trim()); };
@@ -392,9 +392,9 @@ async function home() {
 }
 const show = id => { for (const x of ["home", "busy", "editor"]) $(x).hidden = x !== id; $("projbar").hidden = id !== "editor"; };
 
-let ticking = false, timer;
+let ticking = false, again = false, timer;
 async function tick() {
-  if (ticking) return;
+  if (ticking) { again = true; return; }
   ticking = true; clearTimeout(timer);
   try {
     state = await api("/api/state");
@@ -405,6 +405,7 @@ async function tick() {
       const fresh = state.rev !== tick.rev, changed = JSON.stringify(P) !== JSON.stringify(state.project);
       P = state.project; localRev = state.rev; tick.rev = state.rev;
       if (state.folder !== lastFolder || (!moments.length && state.moments)) { moments = await api("/api/moments"); lastFolder = state.folder; }
+      if (shownDraft < 0) video.poster = thumb(P.cuts[0], P.cuts[0].start + 1, 960);      // something to look at until the first preview
       if (!homeOpen && $("editor").hidden) { show("editor"); opening = false; }
       if (fresh || changed) { const typing = document.activeElement && /INPUT|SELECT/.test(document.activeElement.tagName); render(typing); }
       else drawLane.beats !== state.beats.length && drawLane();
@@ -437,7 +438,7 @@ async function tick() {
   } catch (e) {
     toast(e.message);
     timer = setTimeout(tick, 3000);
-  } finally { ticking = false; }
+  } finally { ticking = false; if (again) { again = false; tick(); } }
 }
 (async () => {
   opt = await api("/api/options");
