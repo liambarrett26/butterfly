@@ -182,6 +182,87 @@ def render_fill() -> dict:
     }
 
 
+def colour_checks() -> dict:
+    """The same six colour bars as SDR (limited, full range, untagged), HLG, PQ and a photo, cut into one
+    reel: every cut must show the same colours, whichever source comes first."""
+    from datetime import datetime
+    from PIL import Image
+    from butterfly.analyse import Clip
+    from butterfly.colour import _2020_TO_709, hdr_to_sdr
+
+    bars = np.array([[.1, .1, .1], [.5, .5, .5], [.78, .78, .78], [.7, .25, .2], [.25, .6, .3], [.25, .3, .7]])
+    light = (bars ** 2.4) @ np.linalg.inv(_2020_TO_709).T * C.HDR_WHITE_NITS     # BT.2020, nits
+    p = (light / 10000) ** (2610 / 16384)
+    pq = ((3424 / 4096 + 2413 / 128 * p) / (1 + 2392 / 128 * p)) ** (2523 / 32)
+    lum = (light / 1000) @ np.array([0.2627, 0.6780, 0.0593])
+    scene = light / 1000 / lum[:, None] ** (0.2 / 1.2)
+    hlg = np.where(scene <= 1 / 12, np.sqrt(3 * scene),
+                   0.17883277 * np.log(np.maximum(12 * scene - 0.28466892, 1e-9)) + 0.55991073)
+
+    def frame(signal):
+        return np.repeat(np.repeat(signal[None], 720, axis=0), [214, 213, 213, 214, 213, 213], axis=1)
+
+    def encode(name, signal, matrix, pix, rng, codec, tags):
+        raw = (np.round(frame(signal) * 65535)).astype("<u2").tobytes()
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", "1280x720",
+                        "-r", "30", "-i", "-", "-vf", f"scale=out_color_matrix={matrix}:out_range={rng},format={pix},"
+                        "loop=loop=29:size=1", "-c:v", codec, *tags, str(DATA / name)],
+                       input=raw, check=True, capture_output=True)
+        return Clip(DATA / name, 1.0, datetime(2026, 1, 1), False, 30.0)
+
+    def tags(prim, trc, mat, rng):
+        return ["-color_primaries", prim, "-color_trc", trc, "-colorspace", mat, "-color_range", rng]
+
+    hdr = lambda trc: ["-x265-params", f"log-level=none:colorprim=bt2020:transfer={trc}:colormatrix=bt2020nc:range=limited"]
+    src = {
+        "limited": encode("col_tv.mp4", bars, "bt709", "yuv420p", "tv", "libx264", tags("bt709", "bt709", "bt709", "tv")),
+        "full range": encode("col_pc.mp4", bars, "bt709", "yuvj420p", "pc", "libx264", tags("bt709", "bt709", "bt709", "pc")),
+        "untagged": encode("col_un.mp4", bars, "bt709", "yuv420p", "tv", "libx264",
+                           ["-bsf:v", "h264_metadata=matrix_coefficients=2:colour_primaries=2:transfer_characteristics=2"]),
+        "HLG": encode("col_hlg.mp4", hlg, "bt2020", "yuv420p10le", "tv", "libx265", hdr("arib-std-b67")),
+        "PQ": encode("col_pq.mp4", pq, "bt2020", "yuv420p10le", "tv", "libx265", hdr("smpte2084")),
+    }
+    Image.fromarray(np.round(frame(bars) * 255).astype(np.uint8)).save(DATA / "col_photo.png")
+    src["photo"] = Clip(DATA / "col_photo.png", 0.0, datetime(2026, 1, 1), False, 0.0, kind="photo")
+
+    def worst(order) -> dict:
+        """Largest channel error (0-255) per source, decoding the reel with the colours its tags claim."""
+        out = DATA / "_colour.mp4"
+        with contextlib.redirect_stdout(io.StringIO()):
+            render([Pick(src[k], 0.0, 1.0, 1.0, "") for k in order], out, 1080, workers=3)
+        res = {}
+        for i, k in enumerate(order):
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{i + 0.5}", "-i", str(out), "-frames:v", "1",
+                                  "-vf", "scale=in_color_matrix=auto:in_range=auto", "-f", "rawvideo",
+                                  "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+            im = np.frombuffer(raw, np.uint8).reshape(1080, 1920, 3).astype(float)
+            got = np.array([im[500:580, int((j + .5) * 320) - 40:int((j + .5) * 320) + 40].mean(axis=(0, 1)) for j in range(6)])
+            res[k] = float(np.abs(got - bars * 255).max())
+        out.unlink()
+        return res
+
+    a, b = worst(list(src)), worst(list(src)[::-1])
+    if max(*a.values(), *b.values()) > 6:
+        print("  colour errors:", a, b)
+    ramp = hdr_to_sdr(np.repeat(np.linspace(0, 1, 50)[:, None], 3, axis=1), "arib-std-b67")[:, 0]
+    return {
+        **{f"reel colours: {k} keeps its colours, first or last": max(a[k], b[k]) <= 6 for k in src},
+        "HDR highlights roll off without clipping early": bool((np.diff(ramp) >= 0).all()) and ramp[42] < 0.995 <= ramp[-1],
+    }
+
+
+def photo_profile() -> bool:
+    """A Display P3 style photo profile is honoured; a photo without one is untouched."""
+    from PIL import Image, ImageCms
+    from butterfly.colour import photo_to_srgb
+    im = Image.new("RGB", (8, 8), (200, 60, 40))
+    same = photo_to_srgb(im) is im
+    im.info["icc_profile"] = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    px = photo_to_srgb(im).getpixel((0, 0))
+    im.info["icc_profile"] = b"broken"
+    return same and max(abs(x - y) for x, y in zip(px, (200, 60, 40))) <= 2 and photo_to_srgb(im) is im
+
+
 def label_checks(clips, picks) -> dict:
     """The labels format round-trips, and evaluation agrees with what the gates should do."""
     path = DATA / "_labels.json"
@@ -741,6 +822,8 @@ def main() -> int:
         **preset_checks(clips),
         **flow_checks(),
         **render_fill(),
+        **colour_checks(),
+        "photo colour profiles: converted, missing or broken ones tolerated": photo_profile(),
         **cli_outputs(),
         **review_checks(),
     }

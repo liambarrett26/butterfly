@@ -253,6 +253,7 @@ butterfly/
 │   ├── score.py             normalisation, quality gates, interest
 │   ├── select_moments.py    candidate windows, MMR selection, beat plan
 │   ├── render.py            ffmpeg cutting, concat, music mix
+│   ├── colour.py            one colour format for every cut: HDR to SDR, range, photo profiles
 │   └── report.py            HTML report and timelines
 ├── tests/
 │   └── run_synthetic.py     synthetic regression suite
@@ -312,7 +313,7 @@ done. Fixes and tuning in between are patch releases.
 
 ### Verified
 
-Tested end-to-end on synthetic clips with injected telemetry (80 / 80 checks
+Tested end-to-end on synthetic clips with injected telemetry (88 / 88 checks
 passing, also in CI):
 
 | Situation | Expected | Result |
@@ -337,6 +338,7 @@ passing, also in CI):
 | Shots (scene change at 10 s) | two shots; one pick per shot; relaxed to fill the reel | ✓ |
 | Faces (simulated detector) | a face in view raises interest there only | ✓ |
 | Audio events (simulated tagger) | laughter raises interest there only; wind gates at most ×0.7 | ✓ |
+| Mixed colour formats (SDR limited / full range / untagged, HLG, PQ, photo) | same colours in every cut, whichever comes first | ✓ |
 | Slow motion (120 fps clip) | half speed from half the source, slot length kept, 30 fps untouched | ✓ |
 | Smart in/out points | a cut moves off a quality dip, onto a motion onset, never overlapping | ✓ |
 | Bursts, Live Photos, clocks, duplicates | burst → best shot; Live Photo `.MOV` not a clip; offset applied; photo of a picked video moment dropped | ✓ |
@@ -363,6 +365,8 @@ Everything below works on synthetic tests, but hasn't met real footage yet:
 - **Audio events:** laughter, cheering and splash on real audio (the trip had
   none; wind and speech were measured).
 - **Slow motion:** on real ≥ 100 fps clips.
+- **HDR video:** HLG and PQ are converted to normal colour in the reel, but
+  only synthetic HDR clips have been tried.
 - **Faces beyond selfies:** groups, and small faces far away (detection runs
   on 320 px analysis frames).
 - **The learned ranker** trained on reviewed labels (the 22 GoPro labels were
@@ -459,6 +463,13 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
 
 ## Changelog
 
+- **Unreleased**
+  - Fixed: reel colours. Every cut is now converted to the same format (BT.709,
+    limited range) before joining. HDR (HLG, PQ) video is tone-mapped instead of
+    looking grey, photos no longer look washed out next to GoPro clips, and the
+    first cut no longer changes how later ones look. Photos with a Display P3
+    profile (iPhones) are converted to sRGB. The analysis and the report's
+    thumbnails still see HDR clips unconverted.
 - **0.9.0** (2026-10-14): Personalisation.
   - Trip presets: `--preset beach|snow|city|bike` adds prompts for that kind of
     trip and tunes weights and gates (`config.PRESETS`). On the mangrove trip,
