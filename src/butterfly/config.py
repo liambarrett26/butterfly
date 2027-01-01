@@ -219,8 +219,9 @@ FILL_ASPECT_TOL = 0.02   # items whose display aspect is off the reel's (16:9) b
 FILL_BLUR = 4.0          # …sit on a blurred copy of themselves: gblur sigma (px) at 1/8 output resolution
 FILL_DIM = 0.7           # brightness multiplier for that blurred background, so the item stands out
 
-HDR_WHITE_NITS = 203     # HDR light level (nits) treated as SDR white (ITU-R BT.2408 reference white)
-HDR_KNEE = 0.6           # share of SDR white (linear light) above which HDR highlights roll off
+# HDR shown as SDR: light level in nits -> share of SDR white. Measured from macOS's own conversion of iPhone clips.
+HDR_CURVE = ((5, .0125), (10, .024), (20, .044), (40, .078), (80, .139), (120, .191), (200, .287), (300, .398),
+             (450, .53), (650, .705), (900, .88), (1000, 1.0))
 
 # ---------------------------------------------------------------- selection
 DIP_PENALTY = 0.6        # a cut in which the lens goes in or out of the water scores this much less

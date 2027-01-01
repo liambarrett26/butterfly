@@ -38,7 +38,8 @@ def probe_colour(path: Path) -> dict:
 def hdr_to_sdr(rgb: np.ndarray, transfer: str) -> np.ndarray:
     """BT.2020 HDR signal [..., 3] in 0..1 -> BT.709 SDR signal in 0..1.
 
-    Light up to HDR_KNEE of SDR white keeps its brightness; above it, highlights roll off smoothly.
+    Follows the curve Macs and iPhones use when they show HDR video as SDR (C.HDR_CURVE, measured on real iPhone
+    clips), so HDR shots sit next to ordinary ones the way people know them from Photos.
     """
     x = np.clip(np.asarray(rgb, float), 0, 1)
     if transfer == "smpte2084":
@@ -50,11 +51,13 @@ def hdr_to_sdr(rgb: np.ndarray, transfer: str) -> np.ndarray:
         scene = np.where(x <= 0.5, x ** 2 / 3, (np.exp((x - c) / a) + b) / 12)
         luma = scene @ np.array([0.2627, 0.6780, 0.0593])
         nits = 1000 * scene * luma[..., None] ** 0.2
-    light = nits / C.HDR_WHITE_NITS
-    peak, k = light.max(axis=-1, keepdims=True), C.HDR_KNEE   # one factor for all channels keeps the hue
-    mapped = np.where(peak <= k, peak, k + (1 - k) * (1 - np.exp(-(peak - k) / (1 - k))))
-    light = light * mapped / np.maximum(peak, 1e-9)
-    return np.clip(light @ _2020_TO_709.T, 0, 1) ** (1 / 2.4)
+    luma = np.maximum(nits @ np.array([0.2627, 0.6780, 0.0593]), 1e-6)[..., None]
+    at, to = np.array(C.HDR_CURVE).T
+    want = np.where(luma < at[0], to[0] * luma / at[0], np.exp(np.interp(np.log(luma), np.log(at), np.log(to))))
+    light = want + ((nits * want / luma) @ _2020_TO_709.T - want) * 1.1    # and a touch more colour, as there
+    peak = light.max(axis=-1, keepdims=True)                  # a colour too bright for SDR gives up some colour, not its hue
+    light = np.where(peak > 1, want + (light - want) * np.clip((1 - want) / np.maximum(peak - want, 1e-9), 0, 1), light)
+    return np.clip(light, 0, 1) ** (1 / 2.4)
 
 
 def write_lut(path: Path, transfer: str, size: int = 65) -> Path:
