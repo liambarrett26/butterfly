@@ -405,6 +405,7 @@ async function tick() {
       const fresh = state.rev !== tick.rev, changed = JSON.stringify(P) !== JSON.stringify(state.project);
       P = state.project; localRev = state.rev; tick.rev = state.rev;
       if (state.folder !== lastFolder || (!moments.length && state.moments)) { moments = await api("/api/moments"); lastFolder = state.folder; }
+      if (shownDraft < 0) video.poster = thumb(P.cuts[0], P.cuts[0].start + 1, 960);      // something to look at until the first preview
       if (!homeOpen && $("editor").hidden) { show("editor"); opening = false; }
       if (fresh || changed) { const typing = document.activeElement && /INPUT|SELECT/.test(document.activeElement.tagName); render(typing); }
       else drawLane.beats !== state.beats.length && drawLane();
