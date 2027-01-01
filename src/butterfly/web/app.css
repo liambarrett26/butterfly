@@ -53,7 +53,7 @@ input[type=checkbox]{accent-color:var(--acc);width:15px;height:15px}
 input[type=range]{accent-color:var(--acc);width:100%}
 #panel{border-left:1px solid var(--line);background:var(--bg2);display:flex;flex-direction:column;min-height:0}
 .tabs{display:flex;border-bottom:1px solid var(--line)}
-.tabs button{flex:1;border:0;border-radius:0;background:transparent;color:var(--dim);padding:11px 2px;font-size:13px;border-bottom:2px solid transparent}
+.tabs{padding:0 6px}.tabs button{flex:1 1 auto;border:0;border-radius:0;background:transparent;color:var(--dim);padding:11px 2px;font-size:13px;border-bottom:2px solid transparent}
 .tabs button[aria-selected=true]{color:var(--fg);border-color:var(--acc)}
 #pane{padding:16px;overflow:auto;flex:1}
 #pane h3{font-size:13px;font-weight:600;margin:20px 0 8px}#pane h3:first-child{margin-top:0}
@@ -89,8 +89,8 @@ input[type=range]{accent-color:var(--acc);width:100%}
 .cut .d{position:absolute;left:6px;bottom:3px;font-size:11px;font-variant-numeric:tabular-nums;text-shadow:0 1px 2px #000}
 .cut .l{position:absolute;right:5px;top:2px;font-size:11px;text-shadow:0 1px 2px #000}
 .cut .h{position:absolute;top:0;bottom:0;right:0;width:9px;cursor:ew-resize}.cut .h:hover,.cut.sel .h{background:#ff8a3dcc}
-.join{position:absolute;top:28px;width:20px;height:20px;margin-left:-10px;border-radius:50%;background:#0d0f10;border:1px solid #59636b;font-size:11px;line-height:17px;padding:0;text-align:center;z-index:4;color:var(--acc2)}
-.join.cutj{width:10px;height:10px;margin-left:-5px;top:34px;color:transparent;opacity:.55}
+.join{position:absolute;top:-11px;width:20px;height:20px;margin-left:-10px;border-radius:50%;background:#0d0f10;border:1px solid #59636b;font-size:11px;line-height:17px;padding:0;text-align:center;z-index:4;color:var(--acc2)}
+.join.cutj{width:10px;height:10px;margin-left:-5px;top:-6px;color:transparent;opacity:.55}
 .gap{position:absolute;top:-3px;bottom:-3px;width:3px;background:var(--acc);border-radius:3px;z-index:10;margin-left:-1.5px}
 #head{position:absolute;top:0;bottom:10px;width:2px;background:#fff;pointer-events:none;z-index:8;left:16px}
 #head::before{content:"";position:absolute;top:0;left:-5px;border:6px solid transparent;border-top-color:#fff}
@@ -98,5 +98,5 @@ input[type=range]{accent-color:var(--acc);width:100%}
 #toast.good{background:#15352b;border-color:#2c7a60}
 dialog{background:var(--bg2);color:var(--fg);border:1px solid var(--line);border-radius:14px;padding:22px;width:min(440px,92vw)}
 dialog::backdrop{background:#000a}dialog h2{margin:0 0 6px;font-size:19px}
-@media (max-width:900px),(max-height:520px){body{overflow:auto}#editor{display:flex;flex-direction:column;height:auto}#screen{min-height:46vh}#panel{order:3;border-left:0;min-height:420px}#lane{overflow-x:auto}#projbar{flex-wrap:wrap}header{flex-wrap:wrap}}
+@media (max-width:900px),(max-height:520px){body{overflow:auto}main{flex:none}#editor{display:flex;flex-direction:column;height:auto}#stage,#lane,#panel{flex:none}#screen{flex:none;height:46vh}#panel{order:3;border-left:0;min-height:420px}#lane{overflow-x:auto}#projbar{flex-wrap:wrap}header{flex-wrap:wrap}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}

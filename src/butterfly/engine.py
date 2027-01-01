@@ -32,6 +32,7 @@ ZOOM_MOVE = 0.06            # slow push in / out over a cut
 PAN_MOVE = 0.05             # slow sideways drift, share of the frame
 RAMP_FAST, RAMP_S = 4.0, 0.45   # speed ramps: peak speed-up, and seconds to settle
 TITLE_S = 2.8
+SPARE = 14                  # extra frames kept with each cached cut, so small trims stay instant
 
 EXACT = "flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"   # the fast path darkens shadows by 3 levels
 
@@ -112,7 +113,7 @@ class Frames:
 
     def __init__(self, c: Cut, path: Path, p: Project, n0: int, n1: int, w: int, h: int, tmp: Path, luts: dict, cache=None):
         self.c, self.n0, self.count = c, n0, n1 - n0
-        self.proc = None
+        self.proc, self.ended = None, False
         cube = write_cube(tmp / f"grade_{c.id}.cube", c.grade if p.auto_colour else {}, p.look, p.look_amount)
         grade = f"scale=in_color_matrix=bt709:in_range=tv:{EXACT},format=gbrp,lut3d=file='{cube}':interp=tetrahedral,format=bgr24"
         if c.kind == "photo":
@@ -132,17 +133,17 @@ class Frames:
         t0 = max(float(src[0]) - .02, 0)
         self.index = np.maximum(np.round((src - t0) * self.rate), 0).astype(int)
         self.need = int(self.index[-1]) + 1
-        key = (str(path), round(t0, 3), self.need, self.rate, self.w, self.h, c.turn, str(sorted(c.grade.items())) if p.auto_colour else "",
+        key = (str(path), round(t0, 3), self.rate, self.w, self.h, c.turn, str(sorted(c.grade.items())) if p.auto_colour else "",
                p.look, round(p.look_amount, 3))
         self.cache, self.key = cache, key
-        self.store = cache.get(key) if cache is not None else None
+        self.store = cache.get(key, self.need) if cache is not None else None
         self.filling: list | None = [] if cache is not None and self.store is None else None
         if self.store is None:
             turn = {0: "", 1: "transpose=1,", 2: "hflip,vflip,", 3: "transpose=2,"}[c.turn]
             vf = (f"fps={self.rate},{turn}" + to_reel(i["colour"], self.w, self.h, luts)
                   + f",scale={self.w}:{self.h}:flags=bicubic,setsar=1,{grade}")
             cmd = ["ffmpeg", "-v", "error"] + (["-hwaccel", "videotoolbox"] if platform.system() == "Darwin" else [])
-            cmd += ["-ss", f"{t0:.4f}", "-i", str(path), "-map", "0:v:0", "-frames:v", str(self.need), "-vf", vf,
+            cmd += ["-ss", f"{t0:.4f}", "-i", str(path), "-map", "0:v:0", "-frames:v", str(self.need + (SPARE if self.filling is not None else 0)), "-vf", vf,
                     "-f", "rawvideo", "-"]
             self.err = tempfile.TemporaryFile()
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self.err, bufsize=self.w * self.h * 3)
@@ -177,6 +178,7 @@ class Frames:
         else:
             f = self._read()
             if f is None:
+                self.ended = True
                 return False
             if self.filling is not None:
                 import cv2
@@ -206,13 +208,16 @@ class Frames:
         return (acc // got).astype(np.uint8) if got > 1 else self.cur
 
     def close(self):
+        if getattr(self, "filling", None) is not None and self.at + 1 >= self.need:
+            while self._advance():                                 # the spare frames, for a slightly longer trim later
+                pass
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
         if self.proc:
             self.proc.stdout.close()
             self.proc.wait()
-        if getattr(self, "filling", None) and len(self.filling) >= self.need * .9:
-            self.cache.put(self.key, self.filling)
+        if getattr(self, "filling", None) and (self.ended or len(self.filling) >= self.need):
+            self.cache.put(self.key, self.filling, self.ended)
 
 
 class FrameCache:
@@ -221,22 +226,24 @@ class FrameCache:
     def __init__(self, limit_mb: int = 600):
         self.limit, self.used, self.d, self.lock = limit_mb * 2 ** 20, 0, OrderedDict(), threading.Lock()
 
-    def get(self, key):
+    def get(self, key, need: int):
         with self.lock:
-            if key in self.d:
-                self.d.move_to_end(key)
-                return self.d[key]
-        return None
+            frames, whole = self.d.get(key, ((), False))
+            if not frames or len(frames) < need and not whole:
+                return None
+            self.d.move_to_end(key)
+            return frames
 
-    def put(self, key, frames):
+    def put(self, key, frames, whole: bool):
+        """whole: the clip ends here, so there will never be more frames than these."""
         size = sum(f.nbytes for f in frames)
         with self.lock:
-            if key in self.d or size > self.limit:
+            if size > self.limit:
                 return
-            self.d[key] = frames
-            self.used += size
+            self.used += size - sum(f.nbytes for f in self.d.pop(key, ((), False))[0])
+            self.d[key] = (frames, whole)
             while self.used > self.limit:
-                self.used -= sum(f.nbytes for f in self.d.popitem(last=False)[1])
+                self.used -= sum(f.nbytes for f in self.d.popitem(last=False)[1][0])
 
 
 # ------------------------------------------------------------------ one layer
