@@ -95,6 +95,15 @@ def info_of(path: Path) -> dict:
     return _probe(str(path), path.stat().st_mtime)
 
 
+LIGHT: dict[str, Path] = {}                                        # original -> small copy for previews (app.Proxies)
+
+
+def light(path: Path) -> Path:
+    """The small copy of a clip if there is one. Only for previews and measuring: exports read the original."""
+    small = LIGHT.get(str(path))
+    return small if small is not None and small.is_file() else path
+
+
 def placement(c: Cut, sw: int, sh: int, w: int, h: int) -> tuple[str, int, int]:
     """-> (mode, decode width, decode height). 'fill' covers the frame and crops; 'fit' shows it all
     over a blurred copy. Auto fills unless that would throw away most of the picture upright-in-wide."""
@@ -109,7 +118,7 @@ def placement(c: Cut, sw: int, sh: int, w: int, h: int) -> tuple[str, int, int]:
 class Frames:
     """Decoded, graded frames of one cut for output frames n0..n1 (relative to the cut's start)."""
 
-    def __init__(self, c: Cut, path: Path, p: Project, n0: int, n1: int, w: int, h: int, tmp: Path, luts: dict, cache=None):
+    def __init__(self, c: Cut, path: Path, p: Project, n0: int, n1: int, w: int, h: int, tmp: Path, luts: dict, cache=None, draft: bool = False):
         self.c, self.n0, self.count = c, n0, n1 - n0
         self.proc, self.ended = None, False
         cube = write_cube(tmp / f"grade_{c.id}.cube", c.grade if p.auto_colour else {}, p.look, p.look_amount)
@@ -151,7 +160,7 @@ class Frames:
             vf = (f"fps={self.rate},{turn}" + to_reel(i["colour"], full, self.h, luts)
                   + f",scale={full}:{self.h}:flags=bicubic,setsar=1" + (f",crop={self.w}:{self.h}:{self.x0}:0" if self.w < full else "") + f",{grade}")
             cmd = ["ffmpeg", "-v", "error"] + (["-hwaccel", "videotoolbox"] if platform.system() == "Darwin" else [])
-            cmd += ["-ss", f"{t0:.4f}", "-i", str(path), "-map", "0:v:0", "-frames:v", str(self.need + (SPARE if self.filling is not None else 0)), "-vf", vf,
+            cmd += ["-ss", f"{t0:.4f}", "-i", str(light(path) if draft else path), "-map", "0:v:0", "-frames:v", str(self.need + (SPARE if self.filling is not None else 0)), "-vf", vf,
                     "-f", "rawvideo", "-"]
             self.err = tempfile.TemporaryFile()
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self.err, bufsize=self.w * self.h * 3)
@@ -201,6 +210,8 @@ class Frames:
             return self.still
         want, step = int(self.index[k]), int(self.index[k] - self.index[max(k - 1, 0)])
         acc, got = None, 0
+        if self.store is not None and want - self.at > 4:          # starting part-way: skip without decoding
+            self.at = min(want - 4, len(self.store) - 2)
         while self.at < want:
             if not self._advance():
                 break
@@ -234,6 +245,15 @@ class FrameCache:
 
     def __init__(self, limit_mb: int = 600):
         self.limit, self.used, self.d, self.lock = limit_mb * 2 ** 20, 0, OrderedDict(), threading.Lock()
+        self.sound: tuple[str, bytes] | None = None
+        self.pieces: OrderedDict[str, bytes] = OrderedDict()       # finished cuts of the preview, encoded (a few hundred KB each)
+
+    def keep_pieces(self, used: dict[str, bytes]) -> None:
+        for k, v in used.items():
+            self.pieces[k] = v
+            self.pieces.move_to_end(k)
+        while len(self.pieces) > 300:                              # enough to undo a few changes of style instantly
+            self.pieces.popitem(last=False)
 
     def get(self, key, need: int):
         with self.lock:
@@ -557,6 +577,12 @@ def _fade(x: np.ndarray, a: float, b: float) -> np.ndarray:
     return x
 
 
+@lru_cache(maxsize=80)
+def _clip_sound(path: str, start: float, length: float) -> np.ndarray:
+    """Shared between previews: don't write to it."""
+    return S.load_audio(Path(path), start, length)
+
+
 def mix_audio(p: Project, folder: Path, music: S.Music | None) -> np.ndarray:
     """Clips' own sound (crossfaded, matched in level) under the music, which ducks for voices."""
     n = int(round(p.total * S.SR))
@@ -573,11 +599,11 @@ def mix_audio(p: Project, folder: Path, music: S.Music | None) -> np.ndarray:
         src0 = float(source_times(c, np.array([-pre]))[0])
         want = c.dur + pre + post
         if steady:
-            x = S.load_audio(path, max(src0, 0), want)
+            x = _clip_sound(str(path), max(src0, 0), want).copy()
         else:                                                     # resample along the ramp: pitch rides the speed
             t = np.arange(int(want * S.SR)) / S.SR - pre
             st = source_times(c, t)
-            raw = S.load_audio(path, max(float(st[0]), 0), float(st[-1] - st[0]) + .1)
+            raw = _clip_sound(str(path), max(float(st[0]), 0), float(st[-1] - st[0]) + .1)
             pos = (st - max(float(st[0]), 0)) * S.SR
             x = np.stack([np.interp(pos, np.arange(len(raw)), raw[:, k]) for k in (0, 1)], 1).astype(np.float32) if len(raw) else raw
         if len(x) < 100:
@@ -636,7 +662,9 @@ def frame_plan(p: Project) -> tuple[list[int], int]:
 
 def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft: bool = False, cache: FrameCache | None = None,
                    cancel: threading.Event | None = None, workers: int = 6) -> Path:
-    """Render to out (mp4). progress(share 0..1, message). Raises Cancelled when cancel is set."""
+    """Render to out (mp4). progress(share 0..1, message). Raises Cancelled when cancel is set.
+
+    With draft and a cache, each cut is encoded on its own and kept, so an edit only repaints the cuts it touched."""
     folder = Path(p.folder).expanduser()
     if not p.cuts:
         raise ValueError("this edit has no cuts")
@@ -653,7 +681,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
         title_s = min(title_s, p.cuts[0].dur - p.cuts[1].tdur / 2 - .2)
     with tempfile.TemporaryDirectory(prefix="butterfly_") as td, ThreadPoolExecutor(workers) as pool, ThreadPoolExecutor(1) as side:
         tmp = Path(td)
-        sound = side.submit(_sound, p, folder, tmp / "sound.wav")
+        sound = side.submit(_sound, p, folder, tmp / "sound.m4a", cache)
         luts = {t: write_lut(tmp / f"{t}.cube", t) for t in HDR_TRANSFERS
                 if any(c.kind == "video" and info_of(folder / c.source)["colour"]["transfer"] == t for c in p.cuts)}
         half = [int(round(c.tdur * FPS / 2)) if i and c.transition != "cut" else 0 for i, c in enumerate(p.cuts)]
@@ -668,17 +696,19 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
                     f = int(round(b * FPS))
                     tail = np.exp(-np.arange(12) / 3.2)
                     kicks[f:f + 12] = np.maximum(kicks[f:f + 12], p.punch * tail[: max(total - f, 0)])
-        silent = tmp / "video.mp4"
-        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-",
-               "-vf", f"scale=in_range=pc:out_color_matrix=bt709:out_range=tv:{EXACT},format=yuv420p"] + _encoder(w, h, draft) + ENCODER_TAGS + [str(silent)]
+        pieces = draft and cache is not None and "libx264" in _encoders()
         errf = open(tmp / "enc.log", "w+b")
-        enc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errf)
-        live: dict[int, tuple[Frames, queue.Queue, threading.Event]] = {}
-        todo = iter(range(len(p.cuts)))
 
-        def feed(fr: Frames, q: queue.Queue, stop: threading.Event):
+        def encoder(path: Path) -> subprocess.Popen:
+            how = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-bf", "0", "-g", "30", "-f", "h264"] if pieces else _encoder(w, h, draft)
+            return subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-",
+                                     "-vf", f"scale=in_range=pc:out_color_matrix=bt709:out_range=tv:{EXACT},format=yuv420p", *how, *ENCODER_TAGS, str(path)],
+                                    stdin=subprocess.PIPE, stderr=errf)
+        live: dict[int, tuple[Frames, queue.Queue, threading.Event]] = {}
+
+        def feed(fr: Frames, q: queue.Queue, stop: threading.Event, k0: int):
             try:
-                for k in range(fr.count):
+                for k in range(k0, fr.count):
                     item = fr.get(k)
                     while not stop.is_set():
                         try:
@@ -693,13 +723,13 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             finally:
                 fr.close()
 
-        def open_cut(i):
+        def open_cut(i, lo):
             a = starts[i] - half[i]
             b = ends[i] + (half[i + 1] if i + 1 < len(half) else 0)
             c = p.cuts[i]
-            fr = Frames(c, folder / c.source, p, a - starts[i], b - starts[i], w, h, tmp, luts, cache)
+            fr = Frames(c, folder / c.source, p, a - starts[i], b - starts[i], w, h, tmp, luts, cache, draft)
             q, stop = queue.Queue(maxsize=8), threading.Event()
-            threading.Thread(target=feed, args=(fr, q, stop), daemon=True).start()
+            threading.Thread(target=feed, args=(fr, q, stop, max(lo - a, 0)), daemon=True).start()
             live[i] = (fr, q, stop)
 
         def pull(i):
@@ -731,50 +761,102 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
 
         live_mode: dict[int, str] = {}
         strips: dict[int, tuple[int, int] | None] = {}
-        pending: list = []
-        try:
+        joins = [starts[i] - half[i] for i in range(len(p.cuts))] + [total]     # where each cut first shows
+        painted, work = [0], [total]
+        enc: list[subprocess.Popen] = []
+
+        def paint(first: int, last: int, path_of) -> None:
+            """Compose cuts first..last. path_of(i) -> a file to start at cut i, or None to carry on with the one before."""
+            pending: list = []                                     # (future, encoder)
+            todo = iter(range(max(first - (half[first] > 0), 0), last + 1))
             nxt = next(todo, None)
-            i = 0
-            for n in range(total):
+            i = first - 1
+            for n in range(joins[first], joins[last + 1]):
                 if cancel is not None and cancel.is_set():
                     raise Cancelled
-                while nxt is not None and (len(live) < 3 or starts[nxt] - half[nxt] <= n):    # keep two cuts warming up
-                    open_cut(nxt)
+                while nxt is not None and (len(live) < 3 or joins[nxt] <= n):    # keep two cuts warming up
+                    open_cut(nxt, joins[first])
                     live_mode[nxt], strips[nxt] = live[nxt][0].mode, live[nxt][0].strip
                     nxt = next(todo, None)
-                while i + 1 < len(p.cuts) and n >= starts[i + 1] - half[i + 1]:
+                while i < last and n >= joins[i + 1]:
                     i += 1
+                    path = path_of(i)
+                    if path is not None:
+                        enc.append(encoder(path))
                 a, b = starts[i] - half[i], starts[i] + half[i]
                 other = pull(i - 1) if i and n < b else None
                 prog = (n - a + .5) / max(b - a, 1)
                 for j in [j for j in live if j < i and not (j == i - 1 and n < b)]:
                     live.pop(j)[2].set()
-                pending.append(pool.submit(compose, n, i, pull(i), other, prog))
+                pending.append((pool.submit(compose, n, i, pull(i), other, prog), enc[-1]))
                 if len(pending) > 2 * workers:
-                    enc.stdin.write(pending.pop(0).result())
-                if n % 15 == 0:
-                    progress(.97 * n / total, f"Cut {i + 1} of {len(p.cuts)}")
-            for f in pending:
-                enc.stdin.write(f.result())
-            enc.stdin.close()
-            if enc.wait():
+                    f, to = pending.pop(0)
+                    to.stdin.write(f.result())
+                painted[0] += 1
+                if painted[0] % 15 == 0:
+                    progress(.97 * painted[0] / work[0], f"Cut {i + 1} of {len(p.cuts)}")
+            for f, to in pending:
+                to.stdin.write(f.result())
+            for j in list(live):
+                live.pop(j)[2].set()
+
+        def finish_encoding() -> None:
+            for e in enc:
+                e.stdin.close()
+            if any([e.wait() for e in enc]):
                 raise BrokenPipeError
+
+        def recipe(i: int) -> str:
+            """Everything that decides how cut i looks on screen, its way in included."""
+            lo, hi = joins[i], joins[i + 1]
+            shown = [i - 1, i] if half[i] else [i]
+            cuts = [{k: v for k, v in vars(p.cuts[j]).items() if k not in ("id", "why", "score", "locked", "volume")} for j in shown]
+            files = [(folder / p.cuts[j].source).stat().st_mtime_ns for j in shown]
+            over = (p.title, p.subtitle, font, title_s, lo) if title is not None and lo <= (title_s + .2) * FPS else None
+            end = (total - lo, fade_n) if fade_n and hi > total - fade_n else None
+            return repr((str(folder), w, h, p.look, p.look_amount, p.auto_colour, font, half[i], [starts[j] - lo for j in shown], hi - lo, cuts, files, over, end,
+                         [round(float(k), 4) for k in kicks[lo:hi]]))
+
+        try:
+            if pieces:
+                silent = tmp / "video.h264"
+                keys = [recipe(i) for i in range(len(p.cuts))]
+                have = {k: cache.pieces.get(k) for k in keys}
+                new = [i for i, k in enumerate(keys) if have[k] is None and joins[i + 1] > joins[i]]
+                work[0] = max(sum(joins[i + 1] - joins[i] for i in new), 1)
+                at = 0
+                while at < len(new):                               # neighbours are painted together: they share decoded frames
+                    end = at
+                    while end + 1 < len(new) and new[end + 1] == new[end] + 1:
+                        end += 1
+                    paint(new[at], new[end], lambda i: tmp / f"{i}.h264")
+                    at = end + 1
+                finish_encoding()
+                for i in new:
+                    have[keys[i]] = (tmp / f"{i}.h264").read_bytes()
+                cache.keep_pieces({k: v for k, v in have.items() if v})
+                silent.write_bytes(b"".join(have[k] or b"" for k in keys))
+            else:
+                silent = tmp / "video.mp4"
+                paint(0, len(p.cuts) - 1, lambda i: None if i else silent)
+                finish_encoding()
         except BrokenPipeError:
             errf.seek(0)
             raise RuntimeError(f"encoding failed: {errf.read().decode(errors='replace')[-800:]}") from None
         finally:
             for _, _, stop in live.values():
                 stop.set()
-            if enc.poll() is None:
-                enc.kill()
-                enc.wait()
+            for e in enc:
+                if e.poll() is None:
+                    e.kill()
+                    e.wait()
             errf.close()
         progress(.98, "Mixing sound")
         wav = sound.result()
         out.parent.mkdir(parents=True, exist_ok=True)
         part = out.with_name(out.stem + ".part" + out.suffix)
-        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(silent), "-i", str(wav), "-map", "0:v", "-map", "1:a",
-                            "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(part)], capture_output=True, text=True)
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", *(["-r", str(FPS), "-f", "h264"] if pieces else []), "-i", str(silent), "-i", str(wav), "-map", "0:v", "-map", "1:a",
+                            "-c", "copy", "-movflags", "+faststart", str(part)], capture_output=True, text=True)
         if r.returncode:
             part.unlink(missing_ok=True)
             raise RuntimeError(f"joining sound and picture failed: {r.stderr[-800:]}")
@@ -783,7 +865,17 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
     return out
 
 
-def _sound(p: Project, folder: Path, path: Path) -> Path:
+def _sound(p: Project, folder: Path, path: Path, cache: FrameCache | None = None) -> Path:
+    """The finished mix as AAC; with a cache, kept for the next preview that sounds the same."""
     from scipy.io import wavfile
-    wavfile.write(path, S.SR, mix_audio(p, folder, music_for(p)))
+    key = repr((str(folder), p.music, p.clip_audio, p.ending,
+                [(c.source, c.kind, c.start, c.dur, c.speed, c.ramp, c.transition, c.tdur, c.volume) for c in p.cuts]))
+    if cache is not None and cache.sound and cache.sound[0] == key:
+        path.write_bytes(cache.sound[1])
+        return path
+    wav = path.with_suffix(".wav")
+    wavfile.write(wav, S.SR, mix_audio(p, folder, music_for(p)))
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-c:a", "aac", "-b:a", "256k", str(path)], check=True, capture_output=True)
+    if cache is not None:
+        cache.sound = (key, path.read_bytes())
     return path

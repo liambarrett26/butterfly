@@ -311,6 +311,7 @@ butterfly/
 │   ├── project.py           the edit itself (project.json)
 │   ├── looks.py             automatic colour correction and looks
 │   ├── engine.py            the compositor: speed, transitions, titles, sound mix
+│   ├── proxies.py           small copies of 4K clips, for quick previews
 │   ├── app.py, web/         `butterfly-app`: the local editor
 │   ├── render.py            the plain v0.9 render (`--classic`, `--days`)
 │   ├── colour.py            one colour format for every cut: HDR to SDR, range, photo profiles
@@ -374,7 +375,7 @@ done. Fixes and tuning in between are patch releases.
 
 ### Verified
 
-Tested end-to-end on synthetic clips with injected telemetry (117 / 117 checks
+Tested end-to-end on synthetic clips with injected telemetry (121 / 121 checks
 passing, also in CI):
 
 | Situation | Expected | Result |
@@ -532,6 +533,8 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
     `--title`, `--take`. The old plain edit is `--classic`.
   - Original soundtracks, composed on your computer to the reel's exact length.
     Cuts land on the beat and follow the music's sections.
+  - Quick previews: only the cuts an edit touches are repainted, and 4K clips get
+    small working copies in `.butterfly/proxies` (exports read the originals).
   - A new compositor: whips, zooms, flashes, light leaks and fades, speed
     ramps, captions, titles, subject-following crops, and levelled horizons.
   - Automatic colour correction, with reds restored underwater, and six looks.

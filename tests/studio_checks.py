@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from butterfly import director, engine, looks, soundtrack
+from butterfly import director, engine, looks, proxies, soundtrack
 from butterfly.app import Studio, serve
 from butterfly.project import ASPECTS, RAMPS, STYLES, TRANSITIONS, Cut, Project
 
@@ -128,6 +128,61 @@ def engine_checks(tmp: Path) -> dict:
     cast = looks.correct(blue, looks.measure((blue * 255).astype(np.uint8), 1.0)).mean((0, 1, 2))
     ok["looks: underwater blue cast is reduced"] = cast[0] / cast[2] > 1.25 * (.35 / 1.1)
     return ok
+
+
+def preview_checks(tmp: Path) -> dict:
+    """Previews reuse finished cuts and read small copies of big clips. Neither may change the picture."""
+    folder = tmp / "big"
+    folder.mkdir()
+    shutil.copy(tmp / "clock.mp4", folder / "clock.mp4")
+    shutil.copy(tmp / "white.mp4", folder / "white.mp4")
+    p = Project(str(folder), [Cut("clock.mp4", 1, 1), Cut("white.mp4", 1, 1, transition="whip", tdur=.4), Cut("clock.mp4", 4, 1, transition="fade", tdur=.4),
+                              Cut("clock.mp4", 6, 1, speed=2)], title="Hi")
+    p.music["mode"] = "none"
+    cache, made, real = engine.FrameCache(), [], engine.Frames
+
+    def draft(name, c=None) -> np.ndarray:
+        engine.render_project(p, tmp / name, 180, draft=True, cache=c)
+        return read(tmp / name)
+
+    class Counted(real):
+        def __init__(self, c, *a, **k):
+            made.append(c.start)
+            super().__init__(c, *a, **k)
+
+    engine.Frames = Counted
+    try:
+        first = draft("a.mp4", cache)
+        made.clear()
+        same = draft("a.mp4", cache)
+        idle = not made
+        p.cuts[3].start = 7
+        edited, touched = draft("b.mp4", cache), sorted(made)
+    finally:
+        engine.Frames = real
+    fresh = draft("c.mp4")
+    # 1440p, with a frame dropped here and there, like a phone's variable frame rate
+    run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=2560x1440:r=30:d=4", "-vf", "select='mod(n,7)'", "-fps_mode", "vfr", "-c:v", "libx264",
+        "-preset", "ultrafast", str(folder / "moving.mp4"))
+    p.cuts, p.title = [Cut("moving.mp4", 1, 1), Cut("white.mp4", 1, .5), Cut("moving.mp4", 2.2, 1, speed=.5)], ""
+    full = draft("d.mp4")
+    work = proxies.Proxies(lambda: False)
+    work.start(folder, [folder / "moving.mp4", folder / "white.mp4"])
+    end = time.time() + 30
+    while not engine.LIGHT and time.time() < end:
+        time.sleep(.1)
+    small = dict(engine.LIGHT)
+    copies = draft("e.mp4")
+    work.stop()
+    engine.LIGHT.clear()
+    gap = lambda k: np.abs(copies[2 + k:28 + k] - full[2:28]).mean()          # k frames early or late
+    return {
+        "preview: nothing repainted when nothing changed": idle and np.array_equal(first, same),
+        "preview: one changed cut repaints only itself": touched == [7] and len(edited) == 120,
+        "preview: kept cuts look like a full render": np.abs(edited - fresh).mean((1, 2)).max() < 4,
+        "preview: small copies only for big clips, and they show the same moments": list(small) == [str(folder / "moving.mp4")]
+            and len(copies) == len(full) and gap(0) < .5 * min(gap(-1), gap(1)),
+    }
 
 
 def director_checks(clips, folder: Path) -> dict:
@@ -254,4 +309,4 @@ def studio_checks(clips, folder: Path) -> dict:
     tmp = folder / "studio"
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
-    return {**soundtrack_checks(), **project_checks(), **engine_checks(tmp), **director_checks(clips, folder), **app_checks(folder, tmp), **web_checks()}
+    return {**soundtrack_checks(), **project_checks(), **engine_checks(tmp), **preview_checks(tmp), **director_checks(clips, folder), **app_checks(folder, tmp), **web_checks()}

@@ -12,6 +12,7 @@ saved as you go in <folder>/.butterfly/project.json. Ctrl+C stops it.
 from __future__ import annotations
 
 import argparse
+import atexit
 import hmac
 import json
 import mimetypes
@@ -20,6 +21,7 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -32,7 +34,8 @@ from urllib.parse import parse_qs, urlparse
 
 from . import config as C
 from . import director
-from .engine import Cancelled, FrameCache, info_of, music_for, render_project, source_span
+from .engine import Cancelled, FrameCache, info_of, light, music_for, render_project, source_span
+from .proxies import Proxies
 from .project import ASPECTS, LOOKS, RAMPS, STYLES, TRANSITIONS, Project
 from .soundtrack import VIBES
 
@@ -64,6 +67,7 @@ class Studio:
         self.make_opts: dict = {}
         self.stale: dict[str, bool] = {}                 # cuts to measure again: id -> from scratch?
         self.thumb_slots = threading.Semaphore(4)
+        self.proxies = Proxies(lambda: bool(self.job["kind"] or self.queue))
         self.seen = time.monotonic()                     # when the window last asked for anything
         threading.Thread(target=self._work, daemon=True).start()
 
@@ -146,6 +150,7 @@ class Studio:
             if project and project.cuts:
                 self.project, self.rev = project, self.rev + 1
         remember(path)
+        self.proxies.start(path, [c.path for c in clips if c.kind == "video"])
         if project and project.cuts:
             self.put("draft")
         else:
@@ -290,7 +295,7 @@ class Studio:
             out.parent.mkdir(parents=True, exist_ok=True)
             tmp = out.with_suffix(f".{threading.get_ident()}.mp4")
             hw = ["-hwaccel", "videotoolbox"] if platform.system() == "Darwin" else []
-            r = subprocess.run(["ffmpeg", "-y", "-v", "error", *hw, "-ss", f"{max(start, 0):.3f}", "-t", f"{dur:.3f}", "-i", str(path), "-an",
+            r = subprocess.run(["ffmpeg", "-y", "-v", "error", *hw, "-ss", f"{max(start, 0):.3f}", "-t", f"{dur:.3f}", "-i", str(light(path)), "-an",
                                 "-vf", "fps=24,scale=400:-2,format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27",
                                 "-movflags", "+faststart", str(tmp)], capture_output=True)
             if r.returncode:
@@ -541,6 +546,8 @@ def main() -> None:
                 time.sleep(20)
             srv.shutdown()
         threading.Thread(target=watch, daemon=True).start()
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    atexit.register(st.proxies.stop)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

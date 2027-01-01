@@ -23,7 +23,7 @@ from . import config as C
 from . import soundtrack as S
 from .analyse import Clip
 from .colour import HDR_TRANSFERS, photo_to_srgb, to_reel, write_lut
-from .engine import camera, info_of, matrix, placement, source_span, source_times
+from .engine import camera, info_of, light, matrix, placement, source_span, source_times
 from .looks import correct, measure
 from .project import STYLES, Cut, Project
 from .score import why
@@ -87,7 +87,7 @@ def sample(path: Path, times: list[float], width: int = 192) -> np.ndarray:
         luts = {tr: write_lut(Path(td) / "hdr.cube", tr)} if tr in HDR_TRANSFERS else {}
         vf = f"{to_reel(i['colour'], w, h, luts)},scale={w}:{h}:in_color_matrix=bt709:in_range=tv,format=rgb24"
         for t in times:
-            r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(min(t, i['dur'] - .1), 0):.3f}", "-i", str(path), "-frames:v", "1",
+            r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(min(t, i['dur'] - .1), 0):.3f}", "-i", str(light(path)), "-frames:v", "1",
                                 "-vf", vf, "-f", "rawvideo", "-"], capture_output=True)
             if len(r.stdout) == w * h * 3:
                 out.append(np.frombuffer(r.stdout, np.uint8).reshape(h, w, 3))
