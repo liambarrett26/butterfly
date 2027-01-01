@@ -75,8 +75,22 @@ def strokes(u: float) -> tuple[list[tuple[np.ndarray, float]], float]:
     return [(p @ np.array([[c, s], [-s, c]]) + [0, bob], k) for p, k in lines], shown
 
 
-def draw(img: np.ndarray, u: float) -> np.ndarray:
-    """The picture with the glass mark over it at u (0..1). Returns a new frame; img is BGR uint8."""
+def place(w: int, h: int, boxes: list) -> list[float]:
+    """Where to put the mark, [x, y] in 0..1: the middle, or the nearest spot that leaves these (x0, y0, x1, y1) boxes clear."""
+    a, b = SIZE * .74 * min(w, h) / w, SIZE * .76 * min(w, h) / h       # half its width and height, with the shadow
+    spots = [(x, y) for x in (.5, .42, .58, .34, .66, .27, .73) for y in (.5, .44, .56, .37, .63, .3, .7)
+             if a + .02 <= x <= .98 - a and b + .02 <= y <= .98 - b] or [(.5, .5)]
+
+    def cost(s):
+        x, y = s
+        hit = sum(max(min(x1, x + a) - max(x0, x - a), 0) * max(min(y1, y + b) - max(y0, y - b), 0) / max((x1 - x0) * (y1 - y0), 1e-6)
+                  for x0, y0, x1, y1 in boxes)
+        return 9 * hit / max(len(boxes), 1) + abs(x - .5) * w / h + abs(y - .5)
+    return list(min(spots, key=cost))
+
+
+def draw(img: np.ndarray, u: float, x: float = .5, y: float = .5) -> np.ndarray:
+    """The picture with the glass mark over it at u (0..1), centred on (x, y). Returns a new frame; img is BGR uint8."""
     import cv2
     h, w = img.shape[:2]
     size = SIZE * min(w, h)
@@ -85,8 +99,9 @@ def draw(img: np.ndarray, u: float) -> np.ndarray:
         return img
     thick = STROKE * size
     pad = int(thick * 2.2)
-    x0, x1 = max(int(w / 2 - size * .78) - pad, 0), min(int(w / 2 + size * .78) + pad, w)
-    y0, y1 = max(int(h / 2 - size * .82) - pad, 0), min(int(h / 2 + size * .62) + pad, h)
+    mx, my = x * w, y * h
+    x0, x1 = max(int(mx - size * .78) - pad, 0), min(int(mx + size * .78) + pad, w)
+    y0, y1 = max(int(my - size * .82) - pad, 0), min(int(my + size * .62) + pad, h)
     out = cv2.convertScaleAbs(img, alpha=1 - .10 * shown)              # the shot steps back a little
     under = out[y0:y1, x0:x1].astype(np.float32)
     rh, rw = under.shape[:2]
@@ -94,7 +109,7 @@ def draw(img: np.ndarray, u: float) -> np.ndarray:
     k = 2 if size < 700 else 1                                         # draw the shape finer than the picture: smooth edges
     mask = np.zeros((rh * k, rw * k), np.uint8)
     for p, t in lines:
-        q = ((p * size + [w / 2 - x0, h / 2 - y0]) * k * 16).round().astype(np.int32)
+        q = ((p * size + [mx - x0, my - y0]) * k * 16).round().astype(np.int32)
         cv2.polylines(mask, [q.reshape(-1, 1, 2)], False, 255, max(int(round(thick * t * k)), 1), cv2.LINE_AA, 4)
     deep = cv2.distanceTransform((mask > 127).astype(np.uint8), cv2.DIST_L2, 5)
     deep = cv2.resize(deep, (rw, rh), interpolation=cv2.INTER_AREA) / k
@@ -114,11 +129,14 @@ def draw(img: np.ndarray, u: float) -> np.ndarray:
     bend = BEND * thick
     glass = np.stack([cv2.remap(clear[..., c], xx + gx * bend * s, yy + gy * bend * s, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
                       for c, s in ((0, 1.10), (1, 1.0), (2, .90))], 2)   # colours part slightly at the rim
-    glass = glass * 1.06 + 20
+    glass = glass + (255 - glass) * .07                                # light adds to what's there: bright skies stay blue, not white
     nx, ny = gx / 1.6, gy / 1.6                                        # light from the upper left, and its echo opposite
     lit = np.clip(nx * .55 + ny * .83, 0, 1) ** 2.2 * 235 + np.clip(-nx * .55 - ny * .83, 0, 1) ** 3 * 120
-    shade = np.clip(-nx * .2 - ny * .5, 0, 1) * (1 - d) * 40
-    glass = np.clip(glass + (lit - shade)[..., None], 0, 255)
+    bright = cv2.GaussianBlur(under, (0, 0), thick * .6).mean(2) / 255    # over a bright picture the rim shows by its shade
+    shade = np.clip(steep / 1.6, 0, 1) ** 1.5 * (1 - d) * (.16 + .34 * bright)
+    glass = glass * (1 - shade)[..., None]
+    lit = np.clip(lit / 235 + .22 * np.clip(steep / 1.6, 0, 1) ** 4, 0, .95)[..., None]
+    glass = glass + (255 - glass) * lit
 
     drop = cv2.GaussianBlur(a, (0, 0), thick * .42)
     drop = cv2.warpAffine(drop, np.float32([[1, 0, 0], [0, 1, thick * .22]]), (rw, rh), borderMode=cv2.BORDER_REPLICATE)

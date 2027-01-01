@@ -760,7 +760,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
                     x = draw(x, caps[j], (n - starts[j]) / FPS, min(d, 4.0))
             x = draw(x, title, n / FPS - .15, title_s)
             if logo_n and n >= total - logo_n:
-                x = logo.draw(x, (n - total + logo_n) / logo_n)
+                x = logo.draw(x, (n - total + logo_n) / logo_n, *p.cuts[-1].mark)
             if fade_n and n >= total - fade_n:
                 import cv2
                 x = cv2.convertScaleAbs(x, alpha=float((total - 1 - n) / fade_n))

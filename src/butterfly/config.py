@@ -223,6 +223,7 @@ HDR_WHITE_NITS = 203     # HDR light level (nits) treated as SDR white (ITU-R BT
 HDR_KNEE = 0.6           # share of SDR white (linear light) above which HDR highlights roll off
 
 # ---------------------------------------------------------------- selection
+DIP_PENALTY = 0.6        # a cut in which the lens goes in or out of the water scores this much less
 TWINS = 0.965            # two cuts from one clip with CLIP embeddings this alike show the same picture: a last resort
 SAME_SCENE_S = 20.0      # two cuts from one clip closer than this look alike, whatever CLIP says (fades out with distance)
 SHOT_MARGIN_S = 0.4      # keep this far from a hard cut inside a clip (its time is only known to half a second)

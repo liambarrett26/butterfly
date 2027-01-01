@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+import platform
 import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,7 @@ from . import config as C
 from . import soundtrack as S
 from .analyse import Clip
 from .colour import HDR_TRANSFERS, photo_to_srgb, to_reel, write_lut
+from . import logo
 from .engine import camera, info_of, light, matrix, placement, source_span, source_times
 from .looks import correct, measure
 from .project import STYLES, Cut, Project
@@ -250,6 +252,32 @@ def keep_heads(cut: Cut, heads: list, iw: int, ih: int, w: int, h: int) -> None:
     cut.roll, cut.sway = 0.0, []
 
 
+def _who(rgb: np.ndarray, people) -> tuple[list, list]:
+    """(faces, bodies), or whatever small thing stands out if nobody is found: a swimmer far off is no body to the detector."""
+    faces, bodies = people.boxes(rgb)
+    if not faces and not bodies and hasattr(people, "things"):
+        bodies = [b for b in people.things(rgb) if b[2] * b[3] < .12]
+    return faces, bodies
+
+
+def mark_spot(cut: Cut, seen: list, iw: int, ih: int, w: int, h: int, mode: str) -> list[float]:
+    """Where the closing logo leaves the people in the shot visible. seen: [(t, rgb)] over the cut."""
+    boxes = []
+    for t, (faces, bodies) in seen:
+        for x, y, bw, bh in faces + bodies:
+            near = .35 if (x, y, bw, bh) in faces else .05
+            c = np.array([[x - bw * (.5 + near), y - bh * (.5 + near)], [x + bw * (.5 + near), y + bh * (.5 + near)]])
+            if mode == "fill":
+                m = matrix(*camera(cut, iw, ih, t, 0.0, w, h), w, h)
+                (x0, x1), (y0, y1) = m @ np.stack([c[:, 0] * iw, c[:, 1] * ih, np.ones(2)])
+            else:
+                (x0, y0), (x1, y1) = (c - .5) * [iw, ih] + [w / 2, h / 2]
+            x0, x1, y0, y1 = max(x0 / w, 0), min(x1 / w, 1), max(y0 / h, 0), min(y1 / h, 1)
+            if x1 > x0 and y1 > y0:
+                boxes.append((x0, y0, x1, y1))
+    return logo.place(w, h, boxes) if boxes else []
+
+
 def sound_level(c: Clip, start: float, span: float) -> float:
     """Clip sound: up for laughter, cheering and voices on camera; down for wind."""
     lo, hi = int(start / C.DT), max(int((start + span) / C.DT), int(start / C.DT) + 1)
@@ -295,14 +323,22 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
         cut.focus = smooth_path([[a * cut.dur, *subject(np.ascontiguousarray(f), people, cut.grade)] for a, f in zip(at, frames)], cut.dur)
     if check:
         keep_heads(cut, [(a * cut.dur, _heads(np.ascontiguousarray(f), people)) for a, f in zip(at, frames)], dw, dh, w, h)
+    cut.mark = []
+    if p.logo and people is not None and p.cuts and cut is p.cuts[-1]:
+        late = [.35, .5, .65, .8, .95]
+        big = sample(path, [cut.start + a * span for a in late], 800)
+        big = big[:, ::-1, ::-1] if cut.turn == 2 else big
+        cut.mark = mark_spot(cut, [(a * cut.dur, _who(np.ascontiguousarray(f), people)) for a, f in zip(late, big)], dw, dh, w, h, mode)
     return cut
 
 
 # ------------------------------------------------------------------ the whole edit
 
 def _fit_window(clip: Clip, centre: float, span: float, taken: list[tuple[float, float]], reach: float = 2.5,
-                least: float = 0.0) -> float | None:
-    """Best start for `span` seconds of a clip near `centre`: high score (at least `least`), no bad moment, inside one shot."""
+                least: float = 0.0, still: bool = False) -> float | None:
+    """Best start for `span` seconds of a clip near `centre`: high score (at least `least`), no bad moment, inside one shot.
+
+    still: the picture has to last, so count how steady it is too."""
     if span > clip.duration - .1:
         return None
     lo_t, hi_t = 0.0, clip.duration
@@ -317,9 +353,27 @@ def _fit_window(clip: Clip, centre: float, span: float, taken: list[tuple[float,
             continue
         lo, hi = int(round(s / C.DT)), max(int(round((s + span) / C.DT)), int(round(s / C.DT)) + 1)
         v = window_score(clip, lo, hi)
+        if still and v > 0:
+            v *= steady(clip, lo, hi)
         if v > max(best, least, 0):
             best, best_s = v, float(s)
     return best_s
+
+
+def steady(c: Clip, lo: int, hi: int) -> float:
+    """Can steps lo..hi be held as a closing shot? 1 = the same calm picture throughout; near 0 = the lens dips
+    under water, the focus or the light goes, or the camera swings about."""
+    f, s = c.feats, 1.0
+    spread = lambda k: float(np.ptp(np.percentile(f[k][lo:hi], [4, 96])))
+    drop = lambda x, a, b: 1 - .9 * float(np.clip((x - a) / (b - a), 0, 1))
+    if "underwater" in f:
+        s *= drop(spread("underwater"), .25, .7)
+    for k, a, b in (("sharpness", .5, 1.0), ("luma", .25, .6)):
+        if k in f:
+            s *= drop(spread(k) / max(float(np.median(f[k][lo:hi])), 1e-6), a, b)
+    if "camera_shake" in f:
+        s *= drop(float(np.median(f["camera_shake"][lo:hi])), .08, .3)
+    return s
 
 
 def _spare(clips: list[Clip], near, span: float, taken: dict, k: int, n: int):
@@ -347,8 +401,26 @@ def _quality(p, key: str) -> float:
     return float(c.raw[key][lo:max(int((p.start + p.src_dur) / C.DT), lo + 1)].mean())
 
 
-def order(picks: list) -> list:
-    """Time order, except a striking opener and, among the last shots, a beautiful one to end on."""
+def _calm(c: Clip, start: float, span: float) -> float:
+    """1 = the picture holds still; near 0 = it jumps (a wave over the lens, a sudden turn). Looks at the frames themselves,
+    because the analysis samples too sparsely to see a splash of a third of a second."""
+    w, h = 96, 54
+    mac = ["-hwaccel", "videotoolbox"] if platform.system() == "Darwin" else []
+    r = subprocess.run(["ffmpeg", "-v", "error", *mac, "-ss", f"{start:.3f}", "-t", f"{span:.3f}", "-i", str(light(c.path)),
+                        "-vf", f"fps=8,scale={w}:{h},format=rgb24", "-f", "rawvideo", "-"], capture_output=True).stdout
+    x = np.frombuffer(r[: len(r) // (w * h * 3) * (w * h * 3)], np.uint8).reshape(-1, h, w, 3).astype(np.float32)
+    if len(x) < 4:
+        return 1.0
+    jump = float(np.abs(np.diff(x, axis=0)).mean((1, 2, 3)).max())
+    restless = float(np.median(np.abs(x - np.median(x, 0)).mean((1, 2, 3))))
+    return (1 - .9 * float(np.clip((jump - 10) / 12, 0, 1))) * (1 - .5 * float(np.clip((restless - 12) / 14, 0, 1)))
+
+
+def order(picks: list, linger: float = 0.0, clips: list[Clip] = ()) -> list:
+    """Time order, except a striking opener and a beautiful, steady shot to end on.
+
+    linger: how long the closing shot has to last, in seconds. clips: where to look for one if it isn't among the picks;
+    it then takes the place of the weakest pick."""
     picks = sorted(picks, key=lambda p: (moment(p), p.clip.path.name))
     if len(picks) < 5:
         return picks
@@ -357,9 +429,29 @@ def order(picks: list) -> list:
     videos = [p for p in picks if p.clip.kind == "video"] or picks
     opener = max(videos, key=look)
     rest = [p for p in picks if p is not opener]
+    clear = lambda x, others: all(x.start + x.src_dur <= q.start or x.start >= q.start + q.src_dur for q in others if q.clip is x.clip)
+    ends = []                                                      # (steadiness, pick): each moment at the length it has to last
+    if linger:
+        for x in [x for c in clips if c.kind == "video" for x in candidates(c, linger) if x.dur >= linger - .01]:
+            s = steady(x.clip, int(round(x.start / C.DT)), int(round((x.start + linger) / C.DT)))
+            if s > .5 and clear(x, [opener]) and sum(not clear(x, [p]) for p in rest) < 2:
+                ends.append((s, x))
+    ends = ends or [(0.0, p) for p in rest]
     # the last shot lingers: calm, good-looking, better still with people, and from late in the day if there's a choice
-    late = {id(p): i / max(len(rest) - 1, 1) for i, p in enumerate(rest)}
-    close = max(rest, key=lambda p: look(p) - .5 * _quality(p, "action") + .25 * _quality(p, "faces") + .7 * late[id(p)])
+    first, last = moment(picks[0]), moment(picks[-1])
+    late = lambda p: float(np.clip((moment(p) - first) / max(last - first, timedelta(seconds=1)), 0, 1))
+    wet = lambda p: float(p.clip.feats["underwater"][int(p.start / C.DT):int((p.start + p.src_dur) / C.DT)].mean()) if "underwater" in p.clip.feats else 0.0
+    worth = lambda e: 2 * e[0] + look(e[1]) - .5 * _quality(e[1], "action") + .25 * _quality(e[1], "faces") + .5 * late(e[1]) - .6 * wet(e[1])
+    ends = sorted(ends, key=worth, reverse=True)
+    if linger and ends[0][0]:
+        ends = ends[:8]
+        with ThreadPoolExecutor(4) as ex:
+            calm = list(ex.map(lambda e: _calm(e[1].clip, e[1].start, linger), ends))
+        ends = sorted([(s * k, x) for (s, x), k in zip(ends, calm)], key=worth, reverse=True)
+    close = ends[0][1]
+    if not any(close is p for p in rest):
+        rest = [p for p in rest if clear(close, [p])] if sum(not clear(close, [p]) for p in rest) else \
+            [p for p in rest if p is not min(rest, key=lambda p: p.score)]
     return [opener] + [p for p in rest if p is not close] + [close]
 
 
@@ -440,7 +532,7 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
         slots = slots[: len(picks)]
         length -= extra
     p.length = round(sum(s["dur"] for s in slots), 4)
-    picks = order(picks[: len(slots)])
+    picks = order(picks[: len(slots)], slots[-1]["dur"], clips)
 
     locked = [c for c in (keep.cuts if keep else []) if c.locked]
     by_name = {c.path.name: c for c in clips}
@@ -450,11 +542,23 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
             taken.setdefault(c.source, []).append((c.start, c.start + source_span(c)))
     cuts: list[Cut] = []
     slow_left = C.SLOWMO_MAX_CUTS if slowmo else 0
+    end, close_at = len(slots) - 1, None
+    if end > 0 and picks[end].clip.kind == "video":                # the closing shot has to last: it gets its place first
+        x, d = picks[end], slots[end]["dur"]
+        others = taken.setdefault(x.clip.path.name, [])
+        close_at = _fit_window(x.clip, x.start + x.src_dur / 2, d, others, still=True)
+        if close_at is not None:
+            others.append((close_at, close_at + d))
     for k, (slot, pk) in enumerate(zip(slots, picks)):
         c, d = pk.clip, slot["dur"]
         cut = Cut(c.path.name, 0.0, d, c.kind, score=round(float(pk.score), 3), why=pk.reasons)
         if c.kind == "photo":
             cut.move = ("in", "out", "left", "right")[k % 4]
+            cuts.append(cut)
+            continue
+        if k == end and close_at is not None:
+            cut.start, cut.why = round(close_at, 3), why(c, int(close_at / C.DT), int((close_at + d) / C.DT) + 1)
+            cut.move = "in"
             cuts.append(cut)
             continue
         if slow_left and c.fps >= C.SLOWMO_MIN_FPS and (slot["energy"] < .6 or pk.score >= np.median([x.score for x in picks])):

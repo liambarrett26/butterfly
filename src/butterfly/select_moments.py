@@ -74,6 +74,9 @@ def window_score(c: Clip, lo: int, hi: int) -> float:
     m = int(round(C.LEAVE_MARGIN_S / C.DT))
     on = float(_someone(c)[max(lo - m, 0):hi + m].mean())
     s *= 1 - C.FACE_LEAVES_PENALTY * min(5 * on * (1 - on), 1.0)
+    if "underwater" in c.feats:                              # the lens bobbing in and out of the water
+        wet = c.feats["underwater"][lo:hi]
+        s *= 1 - C.DIP_PENALTY * float(np.clip(np.ptp(np.percentile(wet, [4, 96])) - .3, 0, .4)) / .4
     return s * (1 - C.DRIFT_PENALTY * float(np.clip((drift(c, lo, hi) - C.DRIFT_LO) / (C.DRIFT_HI - C.DRIFT_LO), 0, 1)))
 
 

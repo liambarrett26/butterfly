@@ -57,6 +57,7 @@ class Cut:
     sway: list = field(default_factory=list)    # [[s from cut start, degrees added to roll]]: horizon lock while the camera tilts
     turn: int = 0                       # quarter turns (0-3), for clips filmed the wrong way up
     grade: dict = field(default_factory=dict)   # automatic colour correction (looks.measure)
+    mark: list = field(default_factory=list)    # [x, y] 0..1 where the closing logo sits, clear of people ([] = middle)
     volume: float = 1.0                 # of the clip's own sound
     text: str = ""                      # caption on this cut
     score: float = 0.0
@@ -151,7 +152,7 @@ def _cut(d: dict) -> Cut:
         raise ValueError(f"bad source file name {src!r}")          # never outside the folder
     c = Cut(source=src)
     for f in fields(Cut):
-        if f.name in d and f.name not in ("source", "focus", "sway", "grade"):
+        if f.name in d and f.name not in ("source", "focus", "sway", "grade", "mark"):
             setattr(c, f.name, _coerce(d[f.name], getattr(c, f.name), f.name))
     for name, allowed in (("transition", TRANSITIONS), ("ramp", RAMPS), ("fit", ("auto", "fill", "fit")),
                           ("kind", ("video", "photo")), ("move", ("none", "in", "out", "left", "right"))):
@@ -162,6 +163,8 @@ def _cut(d: dict) -> Cut:
     c.volume = min(max(c.volume, 0.0), 4.0)
     c.focus = [[float(x) for x in p[:3]] for p in (d.get("focus") or []) if len(p) >= 3][:400]
     c.sway = [[float(x[0]), min(max(float(x[1]), -45.0), 45.0)] for x in (d.get("sway") or []) if len(x) >= 2][:400]
+    c.mark = [min(max(float(x), .1), .9) for x in d.get("mark") or []][:2]
+    c.mark = c.mark if len(c.mark) == 2 else []
     c.grade = {str(k): [float(x) for x in v] if isinstance(v, (list, tuple)) else float(v)
                for k, v in (d.get("grade") or {}).items() if isinstance(v, (int, float, list, tuple))}
     return c
