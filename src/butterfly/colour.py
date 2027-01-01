@@ -19,6 +19,7 @@ from . import config as C
 
 HDR_TRANSFERS = ("arib-std-b67", "smpte2084")   # HLG (iPhone, GoPro), PQ (HDR10)
 TAGS = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+EXACT = "flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"   # swscale's fast path darkens shadows by 2-3 levels
 ENCODER_TAGS = ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
 # linear BT.2020 -> linear BT.709 (ITU-R BT.2087)
 _2020_TO_709 = np.array([[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]])
@@ -71,7 +72,7 @@ def to_reel(info: dict | None, w: int, h: int, luts: dict[str, Path]) -> str:
     luts: {transfer: .cube path} for the HDR transfers. HDR is scaled to fit w×h first, so the LUT
     never runs on full 4K frames for a 1080p reel.
     """
-    to709 = f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,{TAGS}"
+    to709 = f"scale=out_color_matrix=bt709:out_range=tv:{EXACT},format=yuv420p,{TAGS}"
     if info is None:
         return to709
     if info["transfer"] in HDR_TRANSFERS:

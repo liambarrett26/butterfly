@@ -23,7 +23,7 @@ from . import config as C
 from . import soundtrack as S
 from .analyse import Clip
 from .colour import HDR_TRANSFERS, photo_to_srgb, to_reel, write_lut
-from .engine import info_of, placement, roll_zoom, source_span, source_times
+from .engine import camera, info_of, matrix, placement, source_span, source_times
 from .looks import measure
 from .project import STYLES, Cut, Project
 from .score import why
@@ -59,7 +59,7 @@ def plan_slots(music: S.Music | None, length: float, pace: float) -> list[dict]:
             if s["energy"] >= .8 and k == 2 and j % 5 == 0:
                 step = 4                                          # let something breathe between fast cuts
             if not slots:
-                step = max(step, math.ceil(2.1 / period))         # the opener carries the title
+                step = max(step, math.ceil(2.9 / period))         # the opener carries the title
             e = min(i + step, m)
             if m - e < max(k // 2, 1):
                 e = m
@@ -182,6 +182,40 @@ def level(c: Clip, cut: Cut) -> tuple[float, list, int]:
     return roll, [[round(float(x), 2), round(float(y) - roll, 2)] for x, y in zip(t[::2], a[::2])], turn
 
 
+def _heads(rgb: np.ndarray, people) -> list[tuple[float, float, float, float]]:
+    """Boxes (x0, y0, x1, y1 in 0..1) that a crop shouldn't cut: faces with their hair, and the tops of bodies."""
+    faces, bodies = people.boxes(rgb)
+    out = [(x - .6 * w, y - .9 * h, x + .6 * w, y + .6 * h) for x, y, w, h in faces if h > .03]
+    return out + [(x - .3 * w, y - .5 * h, x + .3 * w, y - .25 * h) for x, y, w, h in bodies if h > .15]
+
+
+def _lost(cut: Cut, heads: list, iw: int, ih: int, w: int, h: int) -> float:
+    """Share of the heads' area that the cut's framing leaves outside the picture. heads: [(t, boxes)]."""
+    gone = total = 0.0
+    for t, boxes in heads:
+        m = matrix(*camera(cut, iw, ih, t, 0.0, w, h), w, h)
+        for x0, y0, x1, y1 in boxes:
+            gx, gy = np.meshgrid(np.linspace(max(x0, 0), min(x1, 1), 6) * iw, np.linspace(max(y0, 0), min(y1, 1), 6) * ih)
+            x, y = m @ np.stack([gx.ravel(), gy.ravel(), np.ones(36)])
+            gone += float(((x < 0) | (x > w) | (y < 0) | (y > h)).mean())
+            total += 1
+    return gone / total if total else 0.0
+
+
+def keep_heads(cut: Cut, heads: list, iw: int, ih: int, w: int, h: int) -> None:
+    """Ease off the slow zoom, then the levelling, when they would crop someone's head."""
+    full = (cut.roll, cut.sway, cut.move)
+    if not any(b for _, b in heads) or (not cut.roll and not cut.sway and cut.move == "none"):
+        return
+    cut.roll, cut.sway, cut.move = 0.0, [], "none"
+    least = _lost(cut, heads, iw, ih, w, h) + .06
+    for k, move in ((1, full[2]), (1, "none"), (.75, "none"), (.5, "none"), (.25, "none")):
+        cut.roll, cut.sway, cut.move = round(full[0] * k, 2), [[t, round(a * k, 2)] for t, a in full[1]], move
+        if _lost(cut, heads, iw, ih, w, h) <= least:
+            return
+    cut.roll, cut.sway = 0.0, []
+
+
 def sound_level(c: Clip, start: float, span: float) -> float:
     """Clip sound: up for laughter, cheering and voices on camera; down for wind."""
     lo, hi = int(start / C.DT), max(int((start + span) / C.DT), int(start / C.DT) + 1)
@@ -214,9 +248,10 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
         cut.volume = sound_level(clip, cut.start, span)
     mode, dw, dh = placement(cut, i["w"], i["h"], w, h)
     crops = mode == "fill" and (dw > w * 1.03 or dh > h * 1.03)
-    n = min(max(4, int(cut.dur * 2)), 8) if crops else 3
+    check = people is not None and mode == "fill" and bool(cut.roll or cut.sway or cut.move != "none")
+    n = min(max(4, int(cut.dur * 2)), 8) if crops or check else 3
     at = [(k + .5) / n for k in range(n)]
-    frames = sample(path, [cut.start + a * span for a in at], 320 if crops else 160)
+    frames = sample(path, [cut.start + a * span for a in at], 320 if crops or check else 160)
     if not len(frames):
         return cut
     cut.grade = measure(frames, under)
@@ -224,13 +259,16 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
         frames = frames[:, ::-1, ::-1]
     if crops:
         cut.focus = smooth_path([[a * cut.dur, *subject(np.ascontiguousarray(f), people)] for a, f in zip(at, frames)], cut.dur)
+    if check:
+        keep_heads(cut, [(a * cut.dur, _heads(np.ascontiguousarray(f), people)) for a, f in zip(at, frames)], dw, dh, w, h)
     return cut
 
 
 # ------------------------------------------------------------------ the whole edit
 
-def _fit_window(clip: Clip, centre: float, span: float, taken: list[tuple[float, float]], reach: float = 2.5) -> float | None:
-    """Best start for `span` seconds of a clip near `centre`: high score, no bad moment, inside one shot."""
+def _fit_window(clip: Clip, centre: float, span: float, taken: list[tuple[float, float]], reach: float = 2.5,
+                least: float = 0.0) -> float | None:
+    """Best start for `span` seconds of a clip near `centre`: high score (at least `least`), no bad moment, inside one shot."""
     if span > clip.duration - .1:
         return None
     lo_t, hi_t = 0.0, clip.duration
@@ -244,7 +282,7 @@ def _fit_window(clip: Clip, centre: float, span: float, taken: list[tuple[float,
             continue
         lo, hi = int(round(s / C.DT)), max(int(round((s + span) / C.DT)), int(round(s / C.DT)) + 1)
         v = window_score(clip, lo, hi)
-        if v > max(best, 0):
+        if v > max(best, least, 0):
             best, best_s = v, float(s)
     return best_s
 
@@ -283,8 +321,9 @@ def order(picks: list) -> list:
     videos = [p for p in picks if p.clip.kind == "video"] or picks
     opener = max(videos, key=look)
     rest = [p for p in picks if p is not opener]
-    tail = rest[-max(3, len(rest) // 4):]
-    close = max(tail, key=lambda p: look(p) - .5 * _quality(p, "action"))
+    # the last shot lingers: calm, good-looking, better still with people, and from late in the day if there's a choice
+    late = {id(p): i / max(len(rest) - 1, 1) for i, p in enumerate(rest)}
+    close = max(rest, key=lambda p: look(p) - .5 * _quality(p, "action") + .25 * _quality(p, "faces") + .7 * late[id(p)])
     return [opener] + [p for p in rest if p is not close] + [close]
 
 
@@ -388,14 +427,19 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
         centre = pk.start + pk.src_dur / 2
         others = taken.setdefault(c.path.name, [])
         for _ in range(5):
-            s = _fit_window(c, centre, source_span(cut), others)
+            s = _fit_window(c, centre, source_span(cut), others, least=C.WORTH_KEEPING * float(pk.score) if k else 0.0)
             if s is not None:
                 break
             cut.speed = max(cut.speed * .8, .5 if c.fps >= 50 else .8)   # short of footage: ease the speed down a touch
         if s is None:                                             # no room left here: use the best spare moment nearby
             cut.speed = 1.0
             c, s, pk = _spare(clips, pk, source_span(cut), taken, k, len(slots))
-            if c is None:
+            if c is None and not cuts:                            # the opening shot: show it even if it isn't perfect
+                c = by_name[cut.source]
+                cut.speed = min(1.0, max((c.duration - .1) / d, .1))
+                s, others = float(np.clip(centre - source_span(cut) / 2, 0, max(c.duration - .05 - source_span(cut), 0))), taken[c.path.name]
+                pk = picks[k]
+            elif c is None:
                 last = cuts[-1]
                 last.dur += d                                     # nothing spare: let the previous shot run on
                 if last.kind == "video":                          # from a little earlier if its clip would end

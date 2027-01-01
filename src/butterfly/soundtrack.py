@@ -399,6 +399,60 @@ def compose(vibe: str, length: float, seed: int = 0) -> Music:
     return Music(beats, _inside(secs, length), bpm, out.astype(np.float32))
 
 
+# ------------------------------------------------------------------ mastering
+
+def loudness(x: np.ndarray) -> float:
+    """Integrated loudness in LUFS (ITU-R BS.1770-4: K-weighting, 400 ms blocks, both gates). [N, 2] at 48 kHz."""
+    y = lfilter([1.53512485958697, -2.69169618940638, 1.19839281085285], [1, -1.69065929318241, .73248077421585], x, axis=0)
+    y = lfilter([1, -2, 1], [1, -1.99004745483398, .99007225036621], y, axis=0)
+    block, hop = int(.4 * SR), int(.1 * SR)
+    if len(y) < block:
+        return -99.0
+    e = np.concatenate([[0], np.cumsum((y ** 2).sum(1))])
+    p = np.array([(e[i + block] - e[i]) / block for i in range(0, len(y) - block + 1, hop)])
+    db = lambda v: -.691 + 10 * np.log10(v + 1e-12)
+    p = p[db(p) > -70]
+    if not len(p):
+        return -99.0
+    p = p[db(p) > db(p.mean()) - 10]
+    return float(db(p.mean()))
+
+
+def master(x: np.ndarray, target: float = -14.0, ceiling: float = -2.0) -> np.ndarray:
+    """Bring a mix to streaming loudness with a true-peak limiter (4x oversampled, looks 5 ms ahead), so nothing
+    clips. ceiling is in dBTP, with room for what AAC adds. Quiet recordings are raised by 12 dB at most."""
+    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+    from scipy.signal import resample_poly
+    if len(x) < SR // 2 or not np.abs(x).max() > 1e-4:
+        return x.astype(np.float32)
+    top, out, gain = 10 ** (ceiling / 20), x, 1.0
+    for _ in range(3):                                           # limiting costs a little loudness: aim again
+        gain = min(gain * 10 ** ((target - loudness(out)) / 20), 4.0)
+        y = x * gain
+        peak = np.abs(resample_poly(y, 4, 1, axis=0)).max(1)[: 4 * len(y)].reshape(-1, 4).max(1)
+        n = int(.005 * SR) | 1
+        need = maximum_filter1d(np.maximum(peak / top, 1.0), 2 * n + 1, mode="nearest")
+        # release over ~80 ms, attack within the look-ahead
+        rel = math.exp(-1 / (.08 * SR))
+        db = np.log(need)
+        held = np.maximum(db, _decay(db, rel))
+        out = y * np.exp(-uniform_filter1d(held, n, mode="nearest"))[:, None]
+        if abs(loudness(out) - target) < .3:
+            break
+    return out.astype(np.float32)
+
+
+def _decay(x: np.ndarray, k: float, block: int = 64) -> np.ndarray:
+    """Running maximum that falls away exponentially (k per sample), worked out in blocks."""
+    n = -(-len(x) // block)
+    m = np.pad(x, (0, n * block - len(x))).reshape(n, block).max(1)
+    kb, v, out = k ** block, 0.0, np.empty(n)
+    for i, a in enumerate(m):
+        v = max(a, v * kb)
+        out[i] = v
+    return np.repeat(out, block)[: len(x)]
+
+
 # ------------------------------------------------------------------ your own song
 
 def load_audio(path: Path, start: float = 0.0, length: float | None = None) -> np.ndarray:

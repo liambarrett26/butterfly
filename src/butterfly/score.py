@@ -161,7 +161,10 @@ def _compute_videos(clips: list[Clip], W: dict) -> None:
             gates["dark"] = G["dark_penalty"] + (1 - G["dark_penalty"]) * _ramp(f["luma"][:n], G["dark_luma"] - 10, G["dark_luma"] + 10)
             gates["blown"] = 1 - (1 - G["clipped_penalty"]) * _ramp(f["blown"][:n], G["clipped_frac"], G["clipped_frac"] + 0.2)
         if "clip_bad" in f:
-            gates["clip_bad"] = 1 - (1 - G["clip_bad_floor"]) * _ramp(f["clip_bad"][:n], G["clip_bad_start"], G["clip_bad_full"])
+            under = _ramp(f["underwater"][:n], .3, .7) if "underwater" in f else 0.0
+            bad = np.maximum(_ramp(f["clip_bad"][:n], G["clip_bad_start"], G["clip_bad_full"]),
+                             under * _ramp(f["clip_bad"][:n], G["empty_start"], G["empty_full"]))
+            gates["clip_bad"] = 1 - (1 - G["clip_bad_floor"]) * bad
         gates.update(_looks_gates(f, n))
         if "grav_x" in f:
             a = np.abs(np.degrees(np.arctan2(f["grav_x"][:n], f["grav_y"][:n])))

@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+from scipy.ndimage import median_filter
 
 from . import config as C
 from .analyse import Clip
@@ -70,11 +71,32 @@ def window_score(c: Clip, lo: int, hi: int) -> float:
     if qmin < C.GATES["window_min_q"]:
         return 0.0
     s = float(c.score[lo:hi].mean()) * (0.7 + 0.3 * qmin)
-    face = c.feats.get("face_area")
-    if face is not None and face[lo:hi].max() > C.FACE_STEADY:
-        on = float((face[lo:hi] > C.FACE_LO).mean())
-        s *= 1 - C.FACE_LEAVES_PENALTY * min(4 * on * (1 - on) * 1.3, 1.0)
-    return s
+    m = int(round(C.LEAVE_MARGIN_S / C.DT))
+    on = float(_someone(c)[max(lo - m, 0):hi + m].mean())
+    s *= 1 - C.FACE_LEAVES_PENALTY * min(5 * on * (1 - on), 1.0)
+    return s * (1 - C.DRIFT_PENALTY * float(np.clip((drift(c, lo, hi) - C.DRIFT_LO) / (C.DRIFT_HI - C.DRIFT_LO), 0, 1)))
+
+
+def drift(c: Clip, lo: int, hi: int) -> float:
+    """How different the end of steps lo..hi looks from its start: 1 − cosine of the mean CLIP embeddings of its outer thirds."""
+    if c.emb is None or len(c.emb) < 2:
+        return 0.0
+    i, j = np.searchsorted(c.emb_t, [lo * C.DT - .01, hi * C.DT + .01])
+    v = c.emb[i:j].astype(np.float32)
+    if len(v) < 2:
+        return 0.0
+    k = max(len(v) // 3, 1)
+    a, b = v[:k].sum(0), v[-k:].sum(0)
+    return 1 - float(a @ b) / (float(np.linalg.norm(a) * np.linalg.norm(b)) + 1e-9)
+
+
+def _someone(c: Clip) -> np.ndarray:
+    """Per step: is there a person in the shot? Ignores flicker shorter than about a second."""
+    if "someone" not in c.info:
+        f = c.feats
+        seen = (f["face_area"] > C.FACE_LO) | (f["n_people"] > .5) if "face_area" in f else np.zeros(c.n, bool)
+        c.info["someone"] = median_filter(seen.astype(float), size=int(1.5 / C.DT), mode="nearest")
+    return c.info["someone"]
 
 
 def candidates(c: Clip, L: float) -> list[Pick]:
@@ -240,6 +262,8 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
     cap = max(2, math.ceil(n_seg / max(len(videos), 1)) + C.PICKS_PER_CLIP_SLACK)   # per video clip
     max_photos = n_seg if photos == "only" else int(C.MAX_PHOTO_SHARE * n_seg)
     top = max(p.score for p in pool) or 1.0
+    floor = C.FILLER_SHARE * float(np.percentile([p.score for p in pool], 80))
+    filler = {id(p) for p in pool if p.score < floor and p.clip.kind == "video"}   # last resort
 
     shot_of = {}                                             # candidate -> (clip, shot index)
     for c in videos:
@@ -265,6 +289,8 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
         best, best_val = None, -np.inf
         blocked = False
         for p in remaining:
+            if id(p) in filler:
+                continue
             if p.clip.kind == "photo":
                 if n_photos >= max_photos:
                     continue
@@ -277,10 +303,16 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
             if p.emb is not None:
                 sims = [float(p.emb @ q.emb) for q in chosen if q.emb is not None]
                 red = alike(max(sims)) if sims else 0.0
+            if p.clip.kind == "video":                       # minutes apart is a new scene; seconds apart is the same one
+                near = min((abs(p.start - q.start) for q in chosen if q.clip is p.clip), default=C.SAME_SCENE_S)
+                red = max(red, 1 - near / C.SAME_SCENE_S)
             val = (1 - diversity) * (p.score / top) - diversity * red
             if val > best_val:
                 best, best_val = p, val
         if best is None:
+            if filler:
+                filler = set()
+                continue
             if blocked:
                 shot_cap += 1
                 continue

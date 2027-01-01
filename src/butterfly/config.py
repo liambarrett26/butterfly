@@ -1,14 +1,14 @@
 """All tunable settings live here."""
 
 DT = 0.1                 # analysis timeline resolution (s)
-CACHE_VERSION = 14        # bump to invalidate cached analyses
+CACHE_VERSION = 15        # bump to invalidate cached analyses
 OUTPUT_DIR = ".butterfly"  # Butterfly's folder inside the footage folder: cache/ and report/
 PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HEIC needs the photos extra
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
 
 # ---------------------------------------------------------------- vision
 VISION_FPS = 2.0         # frames per second sampled for vision
-VISION_WIDTH = 320       # decode width for vision frames
+VISION_WIDTH = 480       # decode width for vision frames (Apple's picture score turns erratic below this)
 FLOW_FPS = 6.0           # frames per second for optical flow; a multiple of VISION_FPS (one decode serves both)
 FLOW_WIDTH = 160         # optical-flow frame width (px); motion is reported in frame-widths per second
 FLOW_PAN_S = 1.0         # s; camera motion smoother than this is a deliberate pan or ride, not shake
@@ -83,8 +83,11 @@ EVENT_LO, EVENT_HI = 0.1, 0.5
 BEAUTY_LO, BEAUTY_HI = 0.30, 0.65   # Apple's picture-quality score: where "aesthetic" interest starts and is full
 FACE_LO, FACE_HI = 0.002, 0.03  # largest face as a share of the frame: a selfie face is ~0.05   # event probability where interest starts / is full (absolute: events are rare)
 
-FACE_STEADY = 0.005      # a face this big is the subject: a cut where it leaves or has yet to arrive…
-FACE_LEAVES_PENALTY = 0.4    # …loses up to this share of its score
+FACE_LEAVES_PENALTY = 0.7    # a cut whose person leaves (or has yet to arrive) loses up to this share of its score
+
+LEAVE_MARGIN_S = 1.0     # …counting this much either side: nobody wants to see them halfway out of frame
+DRIFT_LO, DRIFT_HI = 0.13, 0.22   # a cut that ends on something else than it began with (1 − CLIP cosine of its first and
+DRIFT_PENALTY = 0.8      # last thirds): a pan off the subject, a dunk, something in the way. Good cuts measured 0.03–0.12
 
 # ---------------------------------------------------------------- interest weights
 INTEREST_WEIGHTS = {
@@ -138,6 +141,8 @@ GATES = {
     "clip_bad_start": 0.45,   # CLIP negative-prompt prob where penalty starts...
     "clip_bad_full": 0.85,    # ...and where it hits the floor below
     "clip_bad_floor": 0.2,
+    "empty_start": 0.28,      # the same underwater, where it mostly means empty water, which is never worth a cut
+    "empty_full": 0.45,
     "ugly_lo": -0.2,          # Apple's picture-quality score (-1..1): at or below this a shot is unusable above water…
     "ugly_hi": 0.25,          # …and from here up it isn't penalised (underwater everything scores low, so it isn't used there)
     "ugly_floor": 0.15,
@@ -193,9 +198,12 @@ HDR_WHITE_NITS = 203     # HDR light level (nits) treated as SDR white (ITU-R BT
 HDR_KNEE = 0.6           # share of SDR white (linear light) above which HDR highlights roll off
 
 # ---------------------------------------------------------------- selection
+SAME_SCENE_S = 20.0      # two cuts from one clip closer than this look alike, whatever CLIP says (fades out with distance)
+WORTH_KEEPING = 0.6      # a pick squeezed by its neighbours to below this share of its score gives way to another moment
 DIVERSITY = 0.3          # MMR weight on novelty (0 = pure score, 1 = pure variety)
 WINDOW_STRIDE = 0.5      # s between candidate window starts
 CANDIDATES_PER_CLIP = 8
+FILLER_SHARE = 0.55      # shots scoring below this share of the good ones (80th percentile) only fill what would stay empty
 INOUT_SHIFT_S = 0.5      # smart in/out: a cut may move up to this far (s) once its length is final…
 INOUT_Q_STEP = 0.05      # …first to raise its 5th-percentile q (compared in steps of this size)…
 ONSET_WINDOW_S = 0.5     # …then to start where activity (frame change, else loudness) rises over this window…

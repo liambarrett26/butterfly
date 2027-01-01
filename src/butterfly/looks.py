@@ -27,25 +27,37 @@ def measure(frames: np.ndarray, underwater: float | None = None) -> dict:
     mean = x.mean(0)
     hi = np.percentile(x, 97, axis=0)
     missing = float(np.clip((.80 - hi[0] / max(hi[1:].max(), 1e-3)) / .25, 0, 1))
-    water = missing if underwater is None else float(np.clip((underwater - .4) / .3, 0, 1)) * (.35 + .65 * missing)
+    water = missing if underwater is None else float(np.clip((underwater - .4) / .3, 0, 1))
     mid = (y > .15) & (y < .9) & (np.ptp(x, axis=1) < .25)      # near-greys carry the colour cast
     ref = x[mid].mean(0) if mid.sum() > .03 * len(x) else mean
     wb = np.clip((ref.mean() / np.maximum(ref, .02)) ** .35, .93, 1.07)
     lo, top, med = (float(np.percentile(y, p)) for p in (1, 99, 50))
-    return {"mean": [round(float(v), 4) for v in mean], "wb": [round(float(v), 4) for v in wb],
+    sea = {k: [round(float(v), 4) for v in np.percentile(x, p, axis=0)] for k, p in (("wlo", 3), ("wmid", 50), ("whi", 97))} if water > .02 else {}
+    return {**sea, "mean": [round(float(v), 4) for v in mean], "wb": [round(float(v), 4) for v in wb],
             "lo": round(lo, 4), "hi": round(top, 4), "med": round(med, 4), "water": round(water, 3)}
 
 
-def _restore_red(x: np.ndarray, g: dict) -> np.ndarray:
-    """Underwater: refill red (and a little blue) from green, then balance and stretch contrast."""
-    m = np.array(g["mean"])
-    a = g["water"]
-    out = x.copy()
-    gain = np.clip(m[1] - m[0], 0, .5)
-    out[..., 0] = x[..., 0] + a * 1.0 * gain * (1 - x[..., 0]) * x[..., 1] / max(m[1], .05)
-    if m[2] < m[1]:                                              # green water also eats blue
-        out[..., 2] = x[..., 2] + a * .7 * (m[1] - m[2]) * (1 - x[..., 2]) * x[..., 1] / max(m[1], .05)
-    return np.clip(out, 0, 1)
+def _clear_water(x: np.ndarray, g: dict) -> np.ndarray:
+    """Underwater: give each channel its range back around the water's own colour, and turn green murk towards blue.
+
+    Water takes the reds first, then contrast. Moving the typical colour to a natural blue and stretching each channel
+    around it (red most) brings out whatever isn't water. Foam and glare stay white.
+    """
+    lo, mid, hi = (np.array(g[k]) for k in ("wlo", "wmid", "whi"))
+    gone = float(np.clip((.92 - mid[0] / max(mid[1:].max(), 1e-3)) / .45, 0, 1))   # how much red the water took
+    target = np.array([1.03 - .50 * gone, 1.0 - .10 * gone, .97 + .01 * gone])
+    target = target / (target @ LUMA) * .45
+    k = np.clip(.62 / np.maximum(hi - lo, .05), 1.0, 2.0) * np.array([1 + .10 * gone, 1.0, 1.0])
+    y = target + (x - mid) * k
+    y = np.where(y > .8, .8 + .2 * np.tanh((y - .8) / .2), y)
+    y = np.where(y < .12, .12 * np.exp(np.minimum((y - .12) / .12, 0)), y)
+    r, gr, b = y[..., 0], y[..., 1], y[..., 2]
+    r = np.minimum(r, 1.12 * np.maximum(gr, b) + .01)                       # brown fur and sand, not pink
+    gr = np.maximum(gr, .97 * np.minimum(r, b))                             # nothing down there is purple
+    y = np.stack([r, gr, b], -1)
+    grey = (y @ LUMA)[..., None]
+    white = np.clip((x.min(-1, keepdims=True) - np.maximum(mid.min(), hi[0]) - .02) / .12, 0, 1)   # brighter than the water in every channel
+    return np.clip(y + (grey - y) * .85 * white, 0, 1)
 
 
 def correct(x: np.ndarray, g: dict) -> np.ndarray:
@@ -53,15 +65,17 @@ def correct(x: np.ndarray, g: dict) -> np.ndarray:
     if not g:
         return x
     w = g.get("water", 0.0)
-    if w > .02:
-        x = _restore_red(x, g)
+    if w > .02 and "wmid" in g:
+        x = x + (_clear_water(x, g) - x) * w
+        if w > .5:
+            return x
     else:
         x = x * np.array(g["wb"])
     lo, hi = g["lo"], g["hi"]
-    # stretch towards full range, never by much above water; much more underwater, where haze flattens everything
-    k_lo, k_hi = .5 + .4 * w, .45 + .45 * w
+    # stretch towards full range, never by much
+    k_lo, k_hi = .5, .45
     a, b = lo * k_lo, hi + (1 - hi) * (1 - k_hi)
-    max_gain = 1.18 + .9 * w
+    max_gain = 1.18
     if b - a < 1 / max_gain:
         mid = (a + b) / 2
         a, b = mid - .5 / max_gain, mid + .5 / max_gain
@@ -115,6 +129,7 @@ def style(x: np.ndarray, look: str) -> np.ndarray:
 def grade(x: np.ndarray, g: dict, look: str, amount: float) -> np.ndarray:
     x = np.clip(np.asarray(x, float), 0, 1)
     x = correct(x, g)
+    amount *= 1 - .7 * (g or {}).get("water", 0.0)              # a restored underwater picture is already a strong grade
     return np.clip(x + (style(x, look) - x) * amount, 0, 1)
 
 

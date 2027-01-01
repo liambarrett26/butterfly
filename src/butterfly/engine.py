@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from . import soundtrack as S
-from .colour import ENCODER_TAGS, HDR_TRANSFERS, photo_to_srgb, probe_colour, to_reel, write_lut
+from .colour import ENCODER_TAGS, EXACT, HDR_TRANSFERS, photo_to_srgb, probe_colour, to_reel, write_lut
 from .looks import write_cube
 from .project import FPS, STYLES, Cut, Project
 from .vision import display_size
@@ -32,8 +32,6 @@ ZOOM_MOVE = 0.06            # slow push in / out over a cut
 PAN_MOVE = 0.05             # slow sideways drift, share of the frame
 RAMP_FAST, RAMP_S = 4.0, 0.45   # speed ramps: peak speed-up, and seconds to settle
 TITLE_S = 2.8
-
-EXACT = "flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"   # the fast path darkens shadows by 3 levels
 
 
 class Cancelled(Exception):
@@ -264,9 +262,8 @@ def focus_at(c: Cut, t: float) -> tuple[float, float]:
     return float(np.interp(t, f[:, 0], f[:, 1])), float(np.interp(t, f[:, 0], f[:, 2]))
 
 
-def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: int) -> np.ndarray:
-    """Place a decoded frame on the w×h canvas: crop or surround, level, slow move and beat kick."""
-    import cv2
+def camera(c: Cut, iw: int, ih: int, t: float, kick: float, w: int, h: int) -> tuple[float, float, float, float]:
+    """(scale, degrees, centre x, centre y): how a cut that fills the frame is shown at t seconds."""
     u = float(np.clip(t / max(c.dur, 1e-6), -.2, 1.2))
     z, dx = 1.0 + kick, 0.0
     if c.move in ("in", "out"):
@@ -274,11 +271,34 @@ def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: 
     elif c.move in ("left", "right"):
         z *= 1 + 2 * PAN_MOVE
         dx = PAN_MOVE * (1 - 2 * u) * (1 if c.move == "right" else -1)
+    roll = roll_at(c, t)
+    z *= roll_zoom(c, iw, ih, w, h)                              # constant over the cut, so the picture never breathes
+    base = max(w / iw, h / ih)                                   # 1 for video (decoded to size)
+    s = base * z
+    fx, fy = focus_at(c, t)
+    vw, vh = w / s, h / s                                        # visible source window
+    a = math.radians(roll)
+    vw, vh = vw * math.cos(a) + vh * abs(math.sin(a)), vh * math.cos(a) + vw * abs(math.sin(a))   # what the turned window covers
+    cx = np.clip(fx * iw, vw / 2, iw - vw / 2) if iw > vw else iw / 2
+    cy = np.clip(fy * ih, vh / 2, ih - vh / 2) if ih > vh else ih / 2
+    cx += dx * iw / max(z, 1)
+    cx = float(np.clip(cx, vw / 2, iw - vw / 2)) if iw > vw else iw / 2
+    return s, roll, cx, cy
+
+
+def matrix(s: float, roll: float, cx: float, cy: float, w: int, h: int) -> np.ndarray:
+    a = math.radians(roll)
+    ca, sa = math.cos(a) * s, math.sin(a) * s
+    return np.array([[ca, -sa, w / 2 - ca * cx + sa * cy], [sa, ca, h / 2 - sa * cx - ca * cy]], np.float32)
+
+
+def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: int) -> np.ndarray:
+    """Place a decoded frame on the w×h canvas: crop or surround, level, slow move and beat kick."""
+    import cv2
     ih, iw = img.shape[:2]
-    roll = roll_at(c, t) if mode == "fill" else 0.0
-    if mode == "fill":
-        z *= roll_zoom(c, iw, ih, w, h)                         # constant over the cut, so the picture never breathes
     if mode == "fit":
+        u = float(np.clip(t / max(c.dur, 1e-6), -.2, 1.2))
+        z = (1 + kick) * (1 + ZOOM_MOVE * max({"in": u, "out": 1 - u}.get(c.move, 0), 0))
         sm = cv2.resize(img, (max(w // 16, 2), max(h // 16, 2)), interpolation=cv2.INTER_AREA) if abs(iw / ih - w / h) < .05 else \
             _cover(img, max(w // 16, 2), max(h // 16, 2))
         bg = cv2.resize(cv2.GaussianBlur(sm, (0, 0), 3), (w, h), interpolation=cv2.INTER_LINEAR)
@@ -292,24 +312,13 @@ def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: 
         x1, y1 = (w - fg.shape[1]) // 2, (h - fg.shape[0]) // 2
         bg[y1:y1 + fg.shape[0], x1:x1 + fg.shape[1]] = fg
         return bg
-    base = max(w / iw, h / ih)                                   # 1 for video (decoded to size)
-    s = base * z
-    fx, fy = focus_at(c, t)
-    vw, vh = w / s, h / s                                        # visible source window
-    a = math.radians(roll)
-    vw, vh = vw * math.cos(a) + vh * abs(math.sin(a)), vh * math.cos(a) + vw * abs(math.sin(a))   # what the turned window covers
-    cx = np.clip(fx * iw, vw / 2, iw - vw / 2) if iw > vw else iw / 2
-    cy = np.clip(fy * ih, vh / 2, ih - vh / 2) if ih > vh else ih / 2
-    cx += dx * iw / max(z, 1)
-    cx = float(np.clip(cx, vw / 2, iw - vw / 2)) if iw > vw else iw / 2
+    s, roll, cx, cy = camera(c, iw, ih, t, kick, w, h)
     if not roll and abs(s - 1) < 1e-4:
         x0, y0 = int(round(cx - w / 2)), int(round(cy - h / 2))
         out = img[y0:y0 + h, x0:x0 + w]
         if out.shape[:2] == (h, w):
             return out
-    ca, sa = math.cos(a) * s, math.sin(a) * s
-    m = np.array([[ca, -sa, w / 2 - ca * cx + sa * cy], [sa, ca, h / 2 - sa * cx - ca * cy]], np.float32)
-    return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR if s > .6 else cv2.INTER_AREA, borderMode=cv2.BORDER_REFLECT_101)
+    return cv2.warpAffine(img, matrix(s, roll, cx, cy, w, h), (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
 
 
 def _cover(img, w, h):
@@ -332,10 +341,18 @@ def _zoomed(img, z, blur=0.0):
         return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
     if blur < .01:
         return one(z)
-    acc = np.zeros(img.shape, np.uint16)
-    for k in np.linspace(1, 1 + blur, 5):
-        acc += one(z * k)
-    return (acc // 5).astype(np.uint8)
+    out, full = one(z), (w, h)
+    if blur > .06:                                               # nothing sharp is left: half size looks the same
+        out = cv2.resize(out, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        h, w = out.shape[:2]
+    # averaging with a zoomed copy of itself doubles the samples each time, until they're ~4 px apart: a smear, not ghosts
+    n = max(math.ceil(math.log2(max(blur * max(w, h) / 2 / 4, 2))), 1)
+    step = (1 + blur) ** (1 / (2 ** n - 1))
+    for i in range(n):
+        k = step ** (2 ** i)
+        m = np.array([[k, 0, w / 2 * (1 - k)], [0, k, h / 2 * (1 - k)]], np.float32)
+        out = cv2.addWeighted(out, .5, cv2.warpAffine(out, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101), .5, 0)
+    return out if (w, h) == full else cv2.resize(out, full, interpolation=cv2.INTER_LINEAR)
 
 
 @lru_cache(maxsize=4)
@@ -572,10 +589,7 @@ def mix_audio(p: Project, folder: Path, music: S.Music | None) -> np.ndarray:
         at += c.dur
     if p.ending:
         _fade(out, 0.02, min(1.2, p.total / 5))
-    peak = float(np.abs(out).max()) if n else 0
-    if peak > .95:
-        out = np.tanh(out / .95 * 1.0) * .95
-    return out
+    return S.master(out)
 
 
 # ------------------------------------------------------------------ render
@@ -613,6 +627,8 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
     font = STYLES[p.style]["font"]
     title = words(p.title, p.subtitle, font, w, h, False) if p.title or p.subtitle else None
     title_s = min(TITLE_S, total / FPS)
+    if len(p.cuts) > 1 and p.cuts[0].dur >= 1.6:                 # the title belongs to the opening shot: gone before the first join
+        title_s = min(title_s, p.cuts[0].dur - p.cuts[1].tdur / 2 - .2)
     with tempfile.TemporaryDirectory(prefix="butterfly_") as td, ThreadPoolExecutor(workers) as pool, ThreadPoolExecutor(1) as side:
         tmp = Path(td)
         sound = side.submit(_sound, p, folder, tmp / "sound.wav")
