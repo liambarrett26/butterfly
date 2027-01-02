@@ -274,10 +274,11 @@ def plan_slowmo(picks: list[Pick]) -> None:
 
 
 def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVERSITY,
-           photos: str = "auto", slowmo: bool = True) -> list[Pick]:
+           photos: str = "auto", slowmo: bool = True, seen: list = ()) -> list[Pick]:
     """MMR over video windows and photos in one pool -> picks in time order, with planned durations.
 
     photos: "auto" (photos fill at most MAX_PHOTO_SHARE of the cuts), "off", or "only".
+    seen: [(file name, start, seconds)] of moments in earlier takes, which now have to be clearly better to come back.
     """
     L = float(np.median(durations))
     n_seg = len(durations)
@@ -306,6 +307,11 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
         sims = (embs @ embs.T)[np.triu_indices(len(embs), 1)]    # being more alike than this footage usually is
         usual, twins = np.percentile(sims, [30, 98])
         alike = lambda s: float(np.clip((s - usual) / max(twins - usual, .02), 0, 1))
+
+    def fresh(p: Pick) -> float:
+        times = sum(name == p.clip.path.name and (p.clip.kind == "photo" or start < p.start + p.dur + 1 and p.start < start + dur + 1) for name, start, dur in seen)
+        return C.SEEN_BEFORE ** min(times, 3)
+    worth = {id(p): p.score / top * fresh(p) for p in pool}
 
     chosen: list[Pick] = []
     per_clip: dict[Path, int] = {}
@@ -337,7 +343,7 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
                 if not twins_ok and p.emb is not None and any(q.clip is p.clip and q.emb is not None and float(p.emb @ q.emb) > C.TWINS for q in chosen):
                     blocked_twin = True
                     continue
-            val = (1 - diversity) * (p.score / top) - diversity * red
+            val = (1 - diversity) * worth[id(p)] - diversity * red
             if val > best_val:
                 best, best_val = p, val
         if best is None:

@@ -115,6 +115,7 @@ class Studio:
         self.models = None
         self.cache = FrameCache()
         self.make_opts: dict = {}
+        self.shown: list = []                             # (clip, start, seconds) shown in earlier takes of this style
         self.files: list[str] = []                       # what is being analysed, and which of it is done
         self.done: list[str] = []
         self.skipped: list[str] = []                     # files that could not be read
@@ -199,7 +200,7 @@ class Studio:
                 raise Cancelled
             self.folder, self.clips, self.moments, self.project, self.draft_rev, self.exported = path, [], [], None, -1, ""
             self.files, self.done, self.trip = [f.name for f in [*files, *photos]], [], {}
-            self.skipped, self.make_opts = [], {}
+            self.skipped, self.make_opts, self.shown = [], {}, []
         self._load_models()
         scorer, tag, tagger, people = self.models
         clips = analyse_folder(path, files, scorer, tag, False, True, photos, tagger, people, progress=self.tell, seen=self.done.append, skipped=self.skipped)
@@ -262,7 +263,10 @@ class Studio:
                 music = {k: v for k, v in before.music.items() if k not in ("seed", "bpm") and (same or before.music["mode"] == "file" or k != "vibe")}
             allowed = {k: o[k] for k in ("length", "style", "aspect", "photos", "title", "seed") if o.get(k) is not None}
             allowed["fill"] = bool(o.pop("fill", False))
-            p = director.make(clips, folder, music=music, keep=keep, people=self.models[3], progress=self.tell, **allowed)
+            seen = self.shown if same else []
+            if same and "seed" in opts:                  # another take: other good moments, if there are any
+                seen = seen + [(c.source, c.start, source_span(c) if c.kind == "video" else 0.0) for c in before.cuts if not c.locked]
+            p = director.make(clips, folder, music=music, keep=keep, people=self.models[3], progress=self.tell, seen=seen, **allowed)
             if not p.cuts:
                 raise ValueError("There is nothing here to make a reel from")
             p = Project.from_dict(p.to_dict())           # same checks as edits from the window
@@ -287,7 +291,7 @@ class Studio:
                 p.save(folder / C.OUTPUT_DIR / "project.json")
                 self.make_opts = {k: v for k, v in allowed.items() if k not in ("title", "fill")}
                 self.project, self.rev = p, self.rev + 1
-                self.stale = {}
+                self.stale, self.shown = {}, seen
             break
         self.put("draft")
 

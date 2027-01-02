@@ -553,9 +553,10 @@ def auto_style(clips: list[Clip]) -> str:
 
 def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = "auto", aspect: str = "16:9", music: dict | None = None,
          photos: str = "auto", title: str | None = None, diversity: float = C.DIVERSITY, slowmo: bool = True, keep: Project | None = None,
-         people=None, seed: int = 0, progress=None, fill: bool = False) -> Project:
+         people=None, seed: int = 0, progress=None, fill: bool = False, seen: list = ()) -> Project:
     """Scored clips -> a finished edit. keep: an earlier edit whose locked cuts must stay. fill: reach the length even
-    if that takes weaker shots; otherwise the reel gets shorter when the good footage runs out."""
+    if that takes weaker shots; otherwise the reel gets shorter when the good footage runs out.
+    seen: moments of earlier takes (see select)."""
     progress = progress or (lambda share, msg: None)
     style = auto_style(clips) if style == "auto" else style
     st = STYLES[style]
@@ -578,7 +579,7 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
     while True:                                                    # match the number of cuts to the good footage there is
         mus = grid(length)
         slots = closing(plan_slots(mus, length, pace), length)
-        picks = select(clips, [s["dur"] for s in slots], diversity, photos, False)
+        picks = select(clips, [s["dur"] for s in slots], diversity, photos, False, seen)
         if not picks and photos == "auto" and not any(c.kind == "video" for c in clips):
             photos = "only"                                        # a folder of photos makes a photo reel
             continue

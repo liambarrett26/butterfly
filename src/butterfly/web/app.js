@@ -264,7 +264,7 @@ const PANES = {
     state.short > total() + 1 && !making.length ? el("div", {className: "note"}, `There are about ${Math.round(total())} seconds of good moments here, so the reel stops there. `,
       el("button", {className: "small", textContent: `Fill ${mmss(state.short)} anyway`, onclick: () => remake({length: state.short, fill: true})})) : null,
     state.skipped && state.skipped.length ? el("div", {className: "note"}, `${state.skipped.length} ${state.skipped.length === 1 ? "file" : "files"} couldn't be read and ${state.skipped.length === 1 ? "was" : "were"} left out: ${state.skipped.slice(0, 4).join(", ")}${state.skipped.length > 4 ? "…" : ""}`) : null,
-    el("div", {className: "btns"}, el("button", {title: "Same style, new music and joins", onclick: () => remake({seed: Math.floor(Math.random() * 1e6)})}, icon("dice"), "Try another take"), el("button", {onclick: attempt(versions)}, "Earlier versions")),
+    el("div", {className: "btns"}, el("button", {title: "Same style, with other good moments, new music and new joins", onclick: () => remake({seed: Math.floor(Math.random() * 1e6)})}, icon("dice"), "Try another take"), el("button", {onclick: attempt(versions)}, "Earlier versions")),
     h3("Words"),
     text("Title", P.title, v => change(p => p.title = v, {group: "title"}), "No title"),
     text("Subtitle", P.subtitle, v => change(p => p.subtitle = v, {group: "sub"}), "No subtitle"),

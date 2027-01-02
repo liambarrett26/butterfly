@@ -244,6 +244,7 @@ SAME_SCENE_S = 20.0      # two cuts from one clip closer than this look alike, w
 SHOT_MARGIN_S = 0.4      # keep this far from a hard cut inside a clip (its time is only known to half a second)
 WORTH_KEEPING = 0.6      # a pick squeezed by its neighbours to below this share of its score gives way to another moment
 DIVERSITY = 0.3          # MMR weight on novelty (0 = pure score, 1 = pure variety)
+SEEN_BEFORE = 0.85                 # what a moment is worth in the next take, for each take it was already in
 WINDOW_STRIDE = 0.5      # s between candidate window starts
 CANDIDATES_PER_CLIP = 8
 FILLER_SHARE = 0.55      # shots scoring below this share of the good ones (80th percentile) only fill what would stay empty

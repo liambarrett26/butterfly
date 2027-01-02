@@ -284,6 +284,10 @@ def director_checks(clips, folder: Path) -> dict:
         c.locked = True
     tight = director.make(clips, folder, length=10, style="sunny", keep=allk)
     everyone = [c.id for c in tight.cuts] == [c.id for c in allk.cuts] and abs(tight.total - tight.length) < .02
+    first = director.make(clips, folder, length=6, style="sunny")
+    spans = [(c.source, c.start, engine.source_span(c)) for c in first.cuts]
+    again = director.make(clips, folder, length=6, style="sunny", seen=spans)
+    fresh = sum(all(c.source != n or c.start >= a + d or c.start + engine.source_span(c) <= a for n, a, d in spans) for c in again.cuts)
     runs = [(a, b) for a, b in zip(far.cuts[1:-1], far.cuts[2:-1]) if a.source == b.source]
     onward = all(a.start < b.start for a, b in runs)
     for x in (far, director.make(clips, folder, length=45, style="sunny", fill=True)):
@@ -314,6 +318,7 @@ def director_checks(clips, folder: Path) -> dict:
         "director: no moment shown twice, never past a clip's end": all(apart) and all(inside),
         "director: never uses the drop": all(safe),
         "director: locked cuts survive a change of style": kept,
+        "director: another take shows other moments": fresh >= 1,
         "director: every locked cut stays when the reel is made shorter": everyone,
         "director: changing one cut leaves the others alone": others < .16 or others,
         "director: a locked cut keeps its length, join, level and sound, and the edit it came from is untouched": stays,

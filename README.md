@@ -45,7 +45,8 @@ answers on `127.0.0.1`, to the window it opened. Open a folder and it makes a
 first edit by itself. After that:
 
 - **Style** changes the cutting, music, colour and transitions together. Pick
-  a length, or ask for another take. Locked cuts stay.
+  a length, or ask for another take: new music, and other good moments where
+  there are any. Locked cuts stay.
 - **The timeline is real.** Every cut is as wide as it is long, under the
   music's sections and beats. Drag to reorder, drag an edge to trim, press
   Delete to remove. Cut points snap to the beat.
@@ -388,7 +389,7 @@ done. Fixes and tuning in between are patch releases.
 
 ### Verified
 
-Tested end-to-end on synthetic clips with injected telemetry (159 / 159 checks
+Tested end-to-end on synthetic clips with injected telemetry (161 / 161 checks
 passing, also in CI):
 
 | Situation | Expected | Result |
