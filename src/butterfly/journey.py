@@ -171,7 +171,7 @@ def draw(img: np.ndarray, r: dict, n: int, kind: str, units: str) -> np.ndarray:
     per_ms, unit, per_m, munit = UNITS.get(units, UNITS["metric"])
     size = int(short * .235)
     m = int(short * .055)
-    base = h - m - size if w >= h else int(h * .80) - size              # clear of the buttons phones lay over the bottom
+    base = (m if r.get("high") else h - m - size) if w >= h else int(h * .80) - size      # clear of captions, and of the buttons phones lay over the bottom
     box = img[base:base + size, m:m + size]
     if box.shape[0] < size or box.shape[1] < size:
         return img
