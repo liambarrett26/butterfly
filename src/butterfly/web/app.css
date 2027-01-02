@@ -161,3 +161,11 @@ dialog{width:min(520px,94vw);padding:24px}dialog h3{font-size:13px;margin:18px 0
 .tiles{position:absolute;inset:0;display:flex;z-index:-1}.tiles i{flex:1;background:center/cover;min-width:0}.cut{isolation:isolate}
 .cut::after{content:"";position:absolute;inset:0;background:linear-gradient(#0000 55%,#000a);pointer-events:none;z-index:-1}
 @media (max-width:900px){.brand span,.check{font-size:0}.brand{gap:0}.check input{margin:0}#status{display:none}#projbar{gap:6px;flex-wrap:nowrap}.seg button{padding:5px 8px}.seg i{display:none}#folderBtn{max-width:130px}#keys{display:none}}
+/* ---- notes, missing clips, waiting */
+.note{background:var(--bg3);border-radius:8px;padding:9px 12px;font-size:13px;margin:8px 0;color:#c6ccd0;overflow-wrap:anywhere}.note button{margin-left:4px}.note.bad,#status.bad{color:var(--bad)}
+.cut.gone{border-color:var(--bad);background:#3a1d1d}.cut.gone .tiles{display:none}
+.hero .fine{font-size:13px;margin:18px auto 0}
+#busyBack{margin-top:26px}
+.bar.wait i{width:30%!important;animation:sweep 1.3s ease-in-out infinite}@keyframes sweep{from{transform:translateX(-110%)}to{transform:translateX(340%)}}
+.reelbox{position:relative;min-width:0}.reelbox .reel{width:100%}.reelbox .off{position:absolute;right:7px;top:7px;z-index:2;background:#000a;color:#fff;opacity:0;border-radius:50%;width:28px;height:28px;padding:0}.reelbox:hover .off,.reelbox .off:focus-visible{opacity:1}
+dialog{overflow-wrap:anywhere}dialog .btns button{max-width:100%;overflow:hidden;text-overflow:ellipsis}

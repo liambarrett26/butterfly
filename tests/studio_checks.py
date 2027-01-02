@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import http.client
 import json
@@ -17,6 +18,8 @@ import cv2
 import numpy as np
 
 from butterfly import director, engine, gpmf, journey, logo, looks, proxies, search, soundtrack, stills
+from butterfly.cli import score_folder
+from butterfly.photos import analyse_photo
 from butterfly.app import Studio, serve
 from butterfly.project import ASPECTS, RAMPS, STYLES, TRANSITIONS, Cut, Project
 
@@ -229,6 +232,19 @@ def director_checks(clips, folder: Path) -> dict:
     q.cuts[0].dur += .31
     total = q.total
     director.snap(q)
+    whole = director.make(clips, folder, length=45, style="sunny", fill=True).total
+    album = folder / "album"
+    album.mkdir(exist_ok=True)
+    for i in range(3):
+        cv2.imwrite(str(album / f"p{i}.jpg"), cv2.resize(np.random.default_rng(i).integers(0, 255, (18, 24, 3), np.uint8), (960, 720), interpolation=cv2.INTER_CUBIC))
+    still = [analyse_photo(f, None, album / ".c", "x") for f in sorted(album.glob("*.jpg"))]
+    score_folder(still)
+    reel = director.make(still, album, length=15, style="calm")
+    f = copy.deepcopy(q)
+    was = [c.dur for c in f.cuts]
+    f.cuts[1].dur += .4
+    director.snap(f, {f.cuts[1].id})
+    others = max(abs(a - c.dur) for k, (a, c) in enumerate(zip(was, f.cuts)) if k not in (1, 2, len(was) - 1))
     beats = np.array(soundtrack.grid(q.music["vibe"], total).beats)
     moved = np.cumsum([c.dur for c in q.cuts])[:-1]
     return {
@@ -237,6 +253,9 @@ def director_checks(clips, folder: Path) -> dict:
         "director: no moment shown twice, never past a clip's end": all(apart) and all(inside),
         "director: never uses the drop": all(safe),
         "director: locked cuts survive a change of style": kept,
+        "director: changing one cut leaves the others alone": others < .16 or others,
+        "director: fills the length when asked to, whatever the footage": abs(whole - 45) < .05 or whole,
+        "director: a folder of photos makes a reel": len(reel.cuts) == 3 and {c.kind for c in reel.cuts} == {"photo"} or len(reel.cuts),
         "director: an edit snaps to the beat and keeps its length": abs(q.total - total) < 1e-6 and all(np.abs(beats - e).min() < .03 for e in moved),
         "director: moments to swap in": len(director.moments(clips)) > 5,
     }
@@ -313,14 +332,12 @@ def find_checks(clips) -> dict:
     }
 
 
-def app_checks(source: Path, tmp: Path) -> dict:
-    folder = tmp / "trip"
+def _app(source: Path, tmp: Path, name: str):
+    """The real app, serving a copy of two clips. -> (folder, url, port, the headers it is asked with, ask, settle, stop)"""
+    folder = tmp / name
     folder.mkdir()
     for n in ("GX010061.MP4", "GX010063.MP4"):
         shutil.copy(source / n, folder / n)
-    (tmp / "secret.mp4").write_bytes(b"private")
-    digest = lambda: {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.glob("GX*")}
-    before = digest()
     st = Studio(no_clip=True)
     st.models = (None, "none", None, None)
     srv, url = serve(st)
@@ -348,6 +365,17 @@ def app_checks(source: Path, tmp: Path) -> dict:
             time.sleep(.1)
         return s
 
+    def stop():
+        srv.shutdown()
+        srv.server_close()
+    return folder, url, port, jar, ask, settle, stop
+
+
+def app_checks(source: Path, tmp: Path) -> dict:
+    (tmp / "secret.mp4").write_bytes(b"private")
+    folder, url, port, jar, ask, settle, stop = _app(source, tmp, "trip")
+    digest = lambda: {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.glob("GX*")}
+    before = digest()
     locked_out = ask("/api/state")[0] == 403 and ask("/")[0] == 403 and ask("/?k=wrong")[0] == 403
     cookie = ask("/" + url.split("/", 3)[3])[2]["Set-Cookie"]
     jar["Cookie"] = cookie.split(";")[0]
@@ -363,10 +391,12 @@ def app_checks(source: Path, tmp: Path) -> dict:
     p = s["project"]
     p["cuts"] = [{**p["cuts"][0], "text": "hi", "start": 9999.0}, *p["cuts"][1:3]]
     n_cuts = len(p["cuts"])
+    p["logo"] = False                                    # the ending has its own checks; four exports are quicker without it
     saved = ask("/api/project", {"project": p, "snap": False})[0] == 200
     s = settle(lambda s: s["draft"] == s["rev"])
     cut = s["project"]["cuts"][0]
     edited = saved and len(s["project"]["cuts"]) == n_cuts and cut["text"] == "hi" and cut["start"] < 30 and bool(cut["grade"])
+    on_disk = len(Project.load(folder / ".butterfly/project.json").cuts) == n_cuts
     bad = ask("/api/project", {"project": {**p, "cuts": [{"source": "../secret.mp4"}]}})[0] == 400
     names = []
     for _ in range(2):
@@ -390,14 +420,13 @@ def app_checks(source: Path, tmp: Path) -> dict:
     escape = ask("/api/restore", {"name": "../project"})[0] == 400 and ask("/api/photos", {"items": [{"source": "../secret.mp4", "t": 1}]})[0] == 400 \
         and ask("/api/export", {"aspects": ["9:99"]})[0] == 400 and ask("/look?source=../secret.mp4&look=sunny")[0] == 400
     extras = ask("/sample?vibe=calm"), json.loads(ask("/api/wave")[1]), ask(f"/look?source={now[0]['source']}&t=2&look=mono")
-    srv.shutdown()
-    srv.server_close()
+    stop()
     return {
         "app: closed without its key, to other sites and to other addresses": locked_out and private and outside,
         "app: opens a folder, makes an edit and a preview": opened,
         "app: nothing outside the folder can be read": traversal and bad,
         "app: video seeks by byte range, thumbnails load": part[0] == 206 and len(part[1]) == 10 and thumb[0] == 200 and thumb[1][:2] == b"\xff\xd8",
-        "app: an edit is kept inside the clip, measured and saved": edited and len(Project.load(folder / ".butterfly/project.json").cuts) == n_cuts,
+        "app: an edit is kept inside the clip, measured and saved": edited and on_disk,
         "app: exporting twice keeps both files": len(set(names)) == 2 and all(n and Path(n).stat().st_size > 10_000 for n in names),
         "app: one export, several formats": shapes == ["1080,1920", "1080,1080"] or shapes,
         "app: photos go to their own folder, never among the clips": all(x is not None and min(x.shape[:2]) >= 360 for x in pics) and aside,
@@ -405,6 +434,53 @@ def app_checks(source: Path, tmp: Path) -> dict:
         "app: new requests can't reach outside either": escape,
         "app: soundtrack samples, the waveform and look previews load": extras[0][0] == 200 and len(extras[0][1]) > 20_000 and len(extras[1]) == 600 and extras[2][1][:2] == b"\xff\xd8",
         "app: original clips untouched": digest() == before,
+    }
+
+
+def rough_checks(source: Path, tmp: Path) -> dict:
+    """What goes wrong in real use."""
+    folder, url, _, jar, ask, settle, stop = _app(source, tmp, "rough")
+    jar["Cookie"] = ask("/" + url.split("/", 3)[3])[2]["Set-Cookie"].split(";")[0]
+    ask("/api/open", {"folder": str(folder)})
+    s = settle(lambda s: s["project"] and s["draft"] == s["rev"])
+    # choices outlive a remake, an old window can't overwrite a newer edit, a wrong song changes nothing
+    p = s["project"]
+    p |= {"subtitle": "ours", "look": "mono", "clip_audio": .2, "music": {**p["music"], "mode": "none"}}
+    ask("/api/project", {"project": p, "base": s["rev"]})
+    late = ask("/api/project", {"project": {**p, "title": "late"}, "base": s["rev"]})[0]
+    song = ask("/api/project", {"project": {**p, "music": {**p["music"], "mode": "file", "path": str(folder / "nothing.mp3")}}})
+    settle(lambda s: s["draft"] == s["rev"])
+    ask("/api/make", {"style": p["style"], "length": 15})
+    s = settle(lambda s: s["rev"] > 0 and s["draft"] == s["rev"])
+    q = s["project"]
+    chosen = (q["subtitle"], q["look"], q["clip_audio"], q["music"]["mode"]) == ("ours", "mono", .2, "none")
+    # a clip that goes missing: the rest can still be edited, and the export says what is wrong
+    gone = q["cuts"][0]["source"]
+    (folder / gone).rename(tmp / gone)
+    s = json.loads(ask("/api/state")[1])
+    still_ok = ask("/api/project", {"project": {**q, "title": "Still here"}})[0] == 200
+    s2 = settle(lambda s: s["draft"] == s["rev"])
+    ask("/api/export", {"res": 1080})
+    s3 = settle(lambda s: False, 15)
+    missing = s["missing"] == [gone] and still_ok and not s2["error"] and gone in s3["error"]
+    (tmp / gone).rename(folder / gone)
+    # a damaged file is left out and named; leaving a folder works
+    (folder / "GX019999.MP4").write_bytes(b"not a video" * 999)
+    ask("/api/open", {"folder": str(folder)})
+    s = settle(lambda s: s["project"] and s["draft"] == s["rev"])
+    damaged = s["skipped"] == ["GX019999.MP4"] and bool(s["project"]) and not s["error"]
+    (folder / "GX019999.MP4").unlink()
+    ask("/api/open", {"folder": str(folder)})
+    ask("/api/close", {})
+    s = settle(lambda s: not s["folder"])
+    left = not s["folder"] and not s["project"] and not s["error"]
+    stop()
+    return {
+        "app: words, look, sound and silence outlive a remake": chosen or str((q["subtitle"], q["look"], q["clip_audio"], q["music"])),
+        "app: an old window can't overwrite a newer edit, a wrong song is refused": late == 409 and song[0] == 400 and b"as a song" in song[1],
+        "app: a missing clip is marked, and the rest can still be edited": missing or str((s["missing"], still_ok, s2["error"], s3["error"])),
+        "app: a damaged file is left out and named": damaged,
+        "app: a folder can be left while it is being watched": left,
     }
 
 
@@ -423,4 +499,4 @@ def studio_checks(clips, folder: Path) -> dict:
     tmp = folder / "studio"
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
-    return {**soundtrack_checks(), **project_checks(), **engine_checks(tmp), **preview_checks(tmp), **director_checks(clips, folder), **journey_checks(tmp), **find_checks(clips), **app_checks(folder, tmp), **web_checks()}
+    return {**soundtrack_checks(), **project_checks(), **engine_checks(tmp), **preview_checks(tmp), **director_checks(clips, folder), **journey_checks(tmp), **find_checks(clips), **app_checks(folder, tmp), **rough_checks(folder, tmp), **web_checks()}

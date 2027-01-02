@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import copy
 import hashlib
 import hmac
 import json
@@ -50,6 +51,32 @@ VERSIONS = 30                                            # earlier edits kept pe
 RECENT = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "butterfly" / "recent.json"
 
 
+class Stale(ValueError):
+    """An edit made to a version that is no longer the current one."""
+
+
+def standing_in(p: Project, folder: Path) -> Project:
+    """The same edit with a grey card wherever a clip has gone missing, so the preview still lines up."""
+    if all((folder / c.source).is_file() for c in p.cuts):
+        return p
+    from PIL import Image
+    card = folder / C.OUTPUT_DIR / "missing.png"
+    if not card.exists():
+        Image.new("RGB", (640, 360), (38, 42, 46)).save(card)
+    q = copy.deepcopy(p)
+    for c in q.cuts:
+        if not (folder / c.source).is_file():
+            c.source, c.kind, c.move, c.text, c.grade, c.fit = f"{C.OUTPUT_DIR}/{card.name}", "photo", "none", "Missing clip", {}, "fill"
+    return q
+
+
+def check_song(path: str) -> None:
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(Path(path).expanduser())],
+                       capture_output=True, text=True)
+    if r.returncode or "audio" not in r.stdout:
+        raise ValueError(f"Can't read “{Path(path).name}” as a song")
+
+
 class Studio:
     """Everything behind the window. One worker thread does the heavy work, newest request first."""
 
@@ -74,6 +101,9 @@ class Studio:
         self.make_opts: dict = {}
         self.files: list[str] = []                       # what is being analysed, and which of it is done
         self.done: list[str] = []
+        self.skipped: list[str] = []                     # files that could not be read
+        self.short = 0.0                                 # the length asked for, when there wasn't enough good footage
+        self.finished = 0                                # exports completed so far
         self.trip: dict = {}                             # distance, top speed and heights, once measured
         self.stills: list[str] = []
         self.samples = Path(tempfile.mkdtemp(prefix="butterfly_samples_"))
@@ -145,11 +175,12 @@ class Studio:
         with self.lock:
             self.folder, self.clips, self.moments, self.project, self.draft_rev, self.exported = path, [], [], None, -1, ""
             self.files, self.done, self.trip = [f.name for f in [*files, *photos]], [], {}
+            self.skipped, self.short, self.make_opts = [], 0.0, {}
         self._load_models()
         scorer, tag, tagger, people = self.models
-        clips = analyse_folder(path, files, scorer, tag, False, True, photos, tagger, people, progress=self.tell, seen=self.done.append)
+        clips = analyse_folder(path, files, scorer, tag, False, True, photos, tagger, people, progress=self.tell, seen=self.done.append, skipped=self.skipped)
         if not clips:
-            raise ValueError("Nothing usable: every clip is shorter than a second")
+            raise ValueError("None of these files can be read" if self.skipped else "Nothing usable: every clip is shorter than a second")
         score_folder(clips, weights=load_weights("auto", path)[0])
         saved = path / C.OUTPUT_DIR / "project.json"
         project = None
@@ -157,20 +188,31 @@ class Studio:
             try:
                 project = Project.load(saved)
                 project.folder = str(path)
-                project.cuts = [c for c in project.cuts if (path / c.source).is_file()]
             except (ValueError, TypeError, KeyError, json.JSONDecodeError):
                 project = None
         with self.lock:
+            if self.cancel.is_set():
+                raise Cancelled
             self.clips, self.moments = clips, director.moments(clips)
-            if project and project.cuts:
+            if project and any((path / c.source).is_file() for c in project.cuts):
                 self.project, self.rev = project, self.rev + 1
+            else:
+                project = None
         remember(path)
         self.proxies.start(path, [c.path for c in clips if c.kind == "video"])
         threading.Thread(target=self._measure_trip, args=(path, [c.path for c in clips if c.kind == "video"]), daemon=True).start()
-        if project and project.cuts:
+        if project:
             self.put("draft")
         else:
             self.put("make", opts={})
+
+    def close(self) -> None:
+        """Leave the folder, even halfway through watching it."""
+        with self.lock:
+            self.cancel.set()
+            self.queue = []
+            self.folder, self.project, self.clips, self.moments, self.error, self.files, self.done = None, None, [], [], "", [], []
+            self.rev += 1
 
     def _measure_trip(self, folder: Path, paths: list[Path]) -> None:
         trip = journey.stats(paths)
@@ -181,23 +223,33 @@ class Studio:
     def _do_make(self, opts: dict) -> None:
         if not self.clips:
             return
-        now = {"style": self.project.style, "aspect": self.project.aspect, "length": self.project.length} if self.project else {}
+        before = self.project
+        now = {"style": before.style, "aspect": before.aspect, "length": before.length, "seed": before.music["seed"]} if before else {}
         o = {**now, **self.make_opts, **opts}
         keep = o.pop("keep", False) and self.project or None
         music = dict(o.pop("music", {}) or {})
+        same = before is not None and o.get("style") == before.style
+        if before:                                       # the song, its level, or silence were chosen: only the vibe follows the style
+            music = {k: v for k, v in before.music.items() if k not in ("seed",) and (same or before.music["mode"] == "file" or k != "vibe")}
         allowed = {k: o[k] for k in ("length", "style", "aspect", "photos", "title", "seed") if o.get(k) is not None}
-        self.make_opts = {k: v for k, v in allowed.items() if k != "title"}
+        allowed["fill"] = bool(o.pop("fill", False))
+        self.make_opts = {k: v for k, v in allowed.items() if k not in ("title", "fill")}
         p = director.make(self.clips, self.folder, music=music, keep=keep, people=self.models[3], progress=self.tell, **allowed)
         if not p.cuts:
-            raise ValueError("Nothing here is good enough to use: every moment is too dark, blurred or shaky")
+            raise ValueError("There is nothing here to make a reel from")
         p = Project.from_dict(p.to_dict())               # same checks as edits from the window
         with self.lock:
-            before = self.project
             if before:                                   # choices about the whole reel outlive a new take
-                p.units, p.lettering, p.logo = before.units, before.lettering, before.logo
-                if before.style == p.style or before.gauge != "off":
+                before = self.project
+                for k in ("title", "subtitle", "units", "lettering", "logo", "ending", "auto_colour", "look_amount", "clip_audio"):
+                    setattr(p, k, getattr(before, k))
+                if same:
+                    p.look, p.punch = before.look, before.punch
+                if same or before.gauge != "off":
                     p.gauge = before.gauge
                 self.keep_version(before)
+            asked = float(allowed.get("length") or 30)
+            self.short = asked if p.total < asked * .9 else 0.0
             self.project, self.rev = p, self.rev + 1
             p.save(self.folder / C.OUTPUT_DIR / "project.json")
         self.put("draft")
@@ -237,15 +289,23 @@ class Studio:
             self.keep_version(self.project)
             return self.edit(p.to_dict(), False)
 
-    def edit(self, d: dict, snap: bool) -> int:
+    def edit(self, d: dict, snap: bool, base: int | None = None) -> int:
         """Take an edited project from the window; re-measure what changed, in the background."""
         with self.lock:
             if self.project is None:
                 raise ValueError("no project open")
+            if base is not None and base != self.rev:
+                raise Stale("The reel changed while you were editing, so that last change wasn't kept")
             p = Project.from_dict({**d, "folder": str(self.folder)})
+            m, was = p.music, self.project.music
+            if m["mode"] == "file" and (m["path"], m["mode"]) != (was["path"], was["mode"]):
+                check_song(m["path"])
+            known = {c.source for c in self.project.cuts}
             for c in p.cuts:
                 if not (self.folder / c.source).is_file():
-                    raise ValueError(f"no file {c.source}")
+                    if c.source not in known:
+                        raise ValueError(f"no file {c.source}")
+                    continue                             # it went missing: the rest of the reel can still be edited
                 if c.kind == "video":                    # stay inside the clip
                     limit = info_of(self.folder / c.source)["dur"] - .05
                     span = source_span(c)
@@ -255,8 +315,10 @@ class Studio:
                     c.start = min(c.start, max(limit - span, 0))
             old = {c.id: c for c in self.project.cuts}
             if snap:
-                director.snap(p)
+                director.snap(p, {c.id for c in p.cuts if c.id not in old or abs(old[c.id].dur - c.dur) > .005} if m == was else None)
             for c in p.cuts:
+                if not (self.folder / c.source).is_file():
+                    continue
                 o = old.get(c.id)
                 if o and o.source == c.source and o.grade:
                     c.grade, c.focus = o.grade, o.focus  # measured here; the window's copy may be older
@@ -277,7 +339,7 @@ class Studio:
             return
         by_name = {c.path.name: c for c in self.clips}
         for c in p.cuts:
-            if c.id in todo or not c.grade:
+            if (c.id in todo or not c.grade) and (folder / c.source).is_file():
                 roll, turn, vol, auto = c.roll, c.turn, c.volume, bool(c.sway)
                 director.finish(c, by_name.get(c.source), p, self.models[3] if self.models else None)
                 if c.id in todo and not todo[c.id]:      # a trim keeps hand-set levels
@@ -291,11 +353,11 @@ class Studio:
         with self.lock:
             p.save(folder / C.OUTPUT_DIR / "project.json")
         out = folder / C.OUTPUT_DIR / "draft.mp4"
-        render_project(p, out, DRAFT_RES, self.tell, draft=True, cache=self.cache, cancel=self.cancel)
+        render_project(standing_in(p, folder), out, DRAFT_RES, self.tell, draft=True, cache=self.cache, cancel=self.cancel)
         with self.lock:
             if rev == self.rev:
                 self.draft_rev = rev
-        best = max((c for c in p.cuts), key=lambda c: c.score)       # the picture for the first screen
+        best = max((c for c in p.cuts if (folder / c.source).is_file()), key=lambda c: c.score, default=p.cuts[0])       # the picture for the first screen
         try:
             shutil.copyfile(self.look(best.source, best.start + source_span(best) / 2, p.look), folder / C.OUTPUT_DIR / "cover.jpg")
         except (OSError, ValueError):
@@ -304,6 +366,9 @@ class Studio:
     def _do_export(self, res: int, aspects: list[str] | None = None) -> None:
         with self.lock:
             first = Project.from_dict(self.project.to_dict())
+        gone = sorted({c.source for c in first.cuts if not (self.folder / c.source).is_file()})
+        if gone:
+            raise ValueError(f"{gone[0]}{f' and {len(gone) - 1} more' if gone[1:] else ''} can't be found in the folder. Put it back, or swap or remove the cuts marked in red.")
         todo, made = aspects or [first.aspect], []
         for k, a in enumerate(todo):
             p = first
@@ -317,7 +382,7 @@ class Studio:
             told = f"{a} ({k + 1} of {len(todo)})" if len(todo) > 1 else ""
             made.append(str(self._export_one(p, res, lambda s, m, k=k, told=told: self.tell((k + s) / len(todo), told or m))))
         with self.lock:
-            self.exported, self.exports = made[-1], made
+            self.exported, self.exports, self.finished = made[-1], made, self.finished + 1
 
     def _export_one(self, p: Project, res: int, tell) -> Path:
         name = re.sub(r"[^\w\- ]+", "", p.title).strip() or "highlights"
@@ -435,7 +500,7 @@ class Studio:
         with self.lock:
             p = self.project
             d = {"folder": str(self.folder) if self.folder else "", "job": self.job, "queued": [q[0] for q in self.queue], "error": self.error,
-                 "rev": self.rev, "draft": self.draft_rev, "exported": self.exported, "exports": self.exports, "trip": self.trip, "moments": len(self.moments),
+                 "rev": self.rev, "draft": self.draft_rev, "exported": self.exported, "exports": self.exports, "trip": self.trip, "skipped": self.skipped, "short": self.short, "finished": self.finished, "moments": len(self.moments),
                  "project": p.to_dict() if p else None}
         if not p:
             d["files"], d["done"] = self.files, list(self.done)
@@ -445,6 +510,7 @@ class Studio:
                 d["beats"], d["sections"] = (m.beats, m.sections) if m else ([], [])
             except Exception as e:                       # noqa: BLE001 - an unreadable song shouldn't stop editing
                 d["beats"], d["sections"], d["error"] = [], [], d["error"] or str(e)
+            d["missing"] = sorted({c.source for c in p.cuts if not (self.folder / c.source).is_file()})
             d["spans"] = [round(source_span(c), 3) for c in p.cuts]
         return d
 
@@ -501,6 +567,14 @@ def remember(path: Path) -> None:
     try:
         RECENT.parent.mkdir(parents=True, exist_ok=True)
         RECENT.write_text(json.dumps(items[:8]))
+    except OSError:
+        pass
+
+
+def forget(path: str) -> None:
+    """Take a folder off the first screen. Nothing in the folder changes."""
+    try:
+        RECENT.write_text(json.dumps([p for p in recents() if p != path]))
     except OSError:
         pass
 
@@ -665,6 +739,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 400)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+        except Exception:                                # noqa: BLE001
+            traceback.print_exc()
+            self._json({"error": "Something went wrong with that. The details are in the Terminal window."}, 500)
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -687,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
                     d["length"] = min(max(float(d["length"]), 5.0), 300.0)
                 st.put("make", opts=d)
             elif self.path == "/api/project":
-                return self._json({"rev": st.edit(d["project"], bool(d.get("snap")))})
+                return self._json({"rev": st.edit(d["project"], bool(d.get("snap")), d.get("base"))})
             elif self.path == "/api/export":
                 shapes = d.get("aspects") or None
                 if shapes and (not isinstance(shapes, list) or any(a not in ASPECTS for a in shapes)):
@@ -695,6 +772,10 @@ class Handler(BaseHTTPRequestHandler):
                 st.put("export", res=2160 if int(d.get("res", 1080)) >= 2160 else 1080, aspects=list(dict.fromkeys(shapes)) if shapes else None)
             elif self.path == "/api/still":
                 return self._json({"file": st.still(float(d.get("t", 0))).name})
+            elif self.path == "/api/close":
+                st.close()
+            elif self.path == "/api/forget":
+                forget(str(d.get("path", "")))
             elif self.path == "/api/photos":
                 return self._json({"files": st.save_photos(list(d.get("items") or []))})
             elif self.path == "/api/restore":
@@ -713,8 +794,15 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self._json({"error": "not found"}, 404)
             self._json({"ok": True})
+        except Stale as e:
+            self._json({"error": str(e), "stale": True}, 409)
         except (ValueError, KeyError, TypeError) as e:
             self._json({"error": str(e) or "bad request"}, 400)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception:                                # noqa: BLE001 - the window should say something, not lose the line
+            traceback.print_exc()
+            self._json({"error": "Something went wrong with that. The details are in the Terminal window."}, 500)
 
 
 def serve(studio: Studio, port: int = 0) -> tuple[ThreadingHTTPServer, str]:

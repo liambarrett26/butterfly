@@ -14,6 +14,7 @@ from . import config as C
 PHRASES = ("{}", "a photo of {}", "a video frame of {}")
 PLAIN = ("a photo", "a video frame", "a picture of something")
 WINDOW_S = 2.5                       # a result is this long…
+CLOSE = .012                         # cosine above "any picture at all" where words really fit (made-up words and absent things stay below)
 APART_S = 4.0                        # …and this far from the next one in the same clip
 
 
@@ -39,7 +40,7 @@ def find(clips: list, scorer, text: str = "", like: tuple[str, float] | None = N
     hits, every = [], []
     for c in clips:
         e = c.emb.astype(np.float32)
-        s = e @ want - .5 * (e @ plain)                                 # what the words add over "any picture at all"
+        s = e @ want - (1.0 if like is None else .5) * (e @ plain)                                 # what the words add over "any picture at all"
         every.append(s)
         if c.kind == "photo":
             hits.append((float(s[0]), c, 0.0))
@@ -57,7 +58,8 @@ def find(clips: list, scorer, text: str = "", like: tuple[str, float] | None = N
     mid, spread = float(np.median(every)), max(float(np.percentile(every, 84) - np.median(every)), 1e-3)
     hits.sort(key=lambda h: -h[0])
     out = []
-    for s, c, t in hits[:top]:
+    close = like is not None or hits[0][0] > CLOSE
+    for s, c, t in hits[:top if close else 4]:
         z = (s - mid) / spread
         if out and z < .8:                                              # no better than the rest of the folder
             break
@@ -66,5 +68,5 @@ def find(clips: list, scorer, text: str = "", like: tuple[str, float] | None = N
         q = float(c.q[min(k, len(c.q) - 1)]) if c.q is not None and len(c.q) else 1.0
         out.append({"source": c.path.name, "start": round(start, 2), "dur": WINDOW_S if c.kind == "photo" else round(min(WINDOW_S, c.duration), 2),
                     "kind": c.kind, "score": round(float(c.score[min(k, len(c.score) - 1)]), 3) if c.score is not None and len(c.score) else 0.0,
-                    "why": "", "length": round(c.duration, 2), "match": round(float(np.clip(z / 4, 0, 1)), 3), "rough": q < .35})
+                    "why": "", "length": round(c.duration, 2), "match": round(float(np.clip(z / 4, 0, 1)), 3), "rough": q < .35, "close": close})
     return out
