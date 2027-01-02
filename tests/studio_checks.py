@@ -507,6 +507,25 @@ def rough_checks(source: Path, tmp: Path) -> dict:
     s = settle(lambda s: s["rev"] > 0 and s["draft"] == s["rev"])
     q = s["project"]
     chosen = (q["subtitle"], q["look"], q["clip_audio"], q["music"]["mode"]) == ("ours", "mono", .2, "none")
+    # a format, a lock and silence chosen while a new take is being made all hold
+    ask("/api/make", {"seed": 9, "aspect": q["aspect"]})
+    for _ in range(200):
+        s = json.loads(ask("/api/state")[1])
+        if s["job"]["kind"] == "make":
+            break
+        time.sleep(.01)
+    w = s["project"]
+    w["cuts"][0] |= {"locked": True, "volume": 0.0, "dur": 1.5}
+    ask("/api/project", {"project": {**w, "aspect": "1:1"}})
+    s = settle(lambda s: s["draft"] == s["rev"])
+    held = [c for c in s["project"]["cuts"] if c["id"] == w["cuts"][0]["id"]]
+    during = s["project"]["aspect"] == "1:1" and len(held) == 1 and held[0]["volume"] == 0 and abs(held[0]["dur"] - 1.5) < 1e-6
+    q = s["project"]
+    for c in q["cuts"]:
+        c["locked"] = False
+    ask("/api/project", {"project": q})
+    s = settle(lambda s: s["draft"] == s["rev"])
+    q = s["project"]
     # a clip that goes missing: the rest can still be edited, and the export says what is wrong
     gone = q["cuts"][0]["source"]
     (folder / gone).rename(tmp / gone)
@@ -515,20 +534,30 @@ def rough_checks(source: Path, tmp: Path) -> dict:
     s2 = settle(lambda s: s["draft"] == s["rev"])
     ask("/api/export", {"res": 1080})
     s3 = settle(lambda s: False, 15)
+    ask("/api/make", {"style": "action"})
+    s4 = settle(lambda s: s["project"]["style"] == "action" and s["draft"] == s["rev"])
+    around = not s4["error"] and gone not in {c["source"] for c in s4["project"]["cuts"]}
     missing = s["missing"] == [gone] and still_ok and not s2["error"] and gone in s3["error"]
     (tmp / gone).rename(folder / gone)
     # a damaged file is left out and named; leaving a folder works
     (folder / "GX019999.MP4").write_bytes(b"not a video" * 999)
+    run("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=d=3", str(folder / "GX019998.MP4"))       # sound, no picture
+    for f in (folder / ".butterfly" / "cache").glob("GX010061*"):
+        f.write_bytes(f.read_bytes()[:999])                       # a full disk once cut these short
+    (folder / ".butterfly" / "project.json").write_text("{half an ed")
+    kept_before = len(list((folder / ".butterfly" / "versions").glob("*.json")))
     ask("/api/open", {"folder": str(folder)})
     s = settle(lambda s: s["project"] and s["draft"] == s["rev"])
-    damaged = s["skipped"] == ["GX019999.MP4"] and bool(s["project"]) and not s["error"]
+    set_by = len(list((folder / ".butterfly" / "versions").glob("*.json"))) == kept_before + 1
+    damaged = sorted(s["skipped"]) == ["GX019998.MP4", "GX019999.MP4"] and bool(s["project"]) and not s["error"]
     (folder / "GX019999.MP4").unlink()
+    (folder / "GX019998.MP4").unlink()
     card = tmp / "card"
-    (card / "100GOPRO").mkdir(parents=True)
-    shutil.copy(folder / "GX010063.MP4", card / "100GOPRO")
+    (card / "DCIM" / "100GOPRO").mkdir(parents=True)
+    shutil.copy(folder / "GX010063.MP4", card / "DCIM" / "100GOPRO")
     ask("/api/open", {"folder": str(card)})
     s = settle(lambda s: False, 15)
-    inner = s["inside"] == [str(card.resolve() / "100GOPRO")] and "inside" in s["error"]
+    inner = s["inside"] == [str(card.resolve() / "DCIM" / "100GOPRO")] and "inside" in s["error"]
     ask("/api/open", {"folder": str(folder)})
     ask("/api/close", {})
     s = settle(lambda s: not s["folder"])
@@ -538,7 +567,10 @@ def rough_checks(source: Path, tmp: Path) -> dict:
         "app: words, look, sound and silence outlive a remake": chosen or str((q["subtitle"], q["look"], q["clip_audio"], q["music"])),
         "app: an old window can't overwrite a newer edit, a wrong song is refused": late == 409 and song[0] == 400 and b"as a song" in song[1],
         "app: a missing clip is marked, and the rest can still be edited": missing or str((s["missing"], still_ok, s2["error"], s3["error"])),
-        "app: a damaged file is left out and named": damaged,
+        "app: a damaged file is left out and named, a damaged cache made again": damaged or str(s["skipped"]) + s["error"],
+        "app: an edit that can't be read is set aside, never overwritten": set_by,
+        "app: format, locks and sound changed during a new take all hold": during or str((s["project"]["aspect"], held)),
+        "app: a new take works around a missing clip": around or s4["error"],
         "app: points to the folders inside one that has no videos itself": inner,
         "app: a folder can be left while it is being watched": left,
     }

@@ -649,8 +649,13 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
             cut.speed = max(cut.speed * .8, .5 if c.fps >= 50 else .8)   # short of footage: ease the speed down a touch
         if s is None:                                             # no room left here: use the best spare moment nearby
             cut.speed = 1.0
+            pk_clip = c
             c, s, pk = _spare(clips, pk, source_span(cut), taken, k, len(slots))
             if c is None and not cuts:                            # the opening shot: show it even if it isn't perfect
+                lo = float(np.clip(centre - d / 2, 0, max(pk_clip.duration - .05 - d, 0)))
+                if any(lo < e and lo + d > b for b, e in others) and (found := _leftover(clips, pk_clip, d, taken, True)):
+                    pk, c, s, cut.dur = found, found.clip, found.start, found.dur
+            if c is None and not cuts:
                 c = by_name[cut.source]
                 cut.speed = min(1.0, max((c.duration - .1) / d, .1))
                 s, others = float(np.clip(centre - source_span(cut) / 2, 0, max(c.duration - .05 - source_span(cut), 0))), taken[c.path.name]
@@ -688,6 +693,8 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
     done = [0]
     def one(cut):
         mine = (cut.roll, cut.sway, cut.turn, cut.volume) if cut.locked and cut.grade else None
+        if not (folder / cut.source).is_file():                    # a locked cut whose clip has gone: marked in the app
+            return cut
         out = finish(cut, by_name.get(cut.source), p, people)      # Vision makes a new request each time, so threads can share it
         if mine:
             cut.roll, cut.sway, cut.turn, cut.volume = mine        # a locked cut stays as it was left
@@ -835,6 +842,7 @@ def snap(p: Project, changed: set[str] | None = None) -> None:
             b = float(ok[np.argmin(np.abs(ok - want))])
         if abs(b - want) > (.6 if changed is None or c.id in changed else .15):
             b = want
-        c.dur, t = b - t, b
+        c.dur = max(b - t, .25)                            # never a cut too short to show
+        t += c.dur
     if changed is None:
         p.cuts[-1].dur = max(total - t, .5)

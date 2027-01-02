@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import shutil
-import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,7 +27,7 @@ from .photos import (analyse_photo, apply_clock_offsets, assign_times, collapse_
                      live_photo_motion, parse_clock_offset)
 from . import director
 from .engine import render_project, source_span
-from .project import ASPECTS, LETTERING, LOOKS, STYLES
+from .project import ASPECTS, LETTERING, LOOKS, STYLES, set_aside
 from .render import render
 from .soundtrack import VIBES
 from .report import write_report
@@ -84,7 +83,7 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
                 left.remove(f)
                 try:
                     c, took = job.result()
-                except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:      # damaged, or still being copied
+                except Exception as e:  # noqa: BLE001      # damaged, or still being copied
                     bad.append((f, e))
                     print(f"  [{i}/{len(files)}] {f.name} can't be read, so it's left out")
                     continue
@@ -193,6 +192,8 @@ def main() -> None:
     if not files and not photos:
         sys.exit(f"No videos ({', '.join(C.VIDEO_EXTS)}) or photos ({', '.join(C.PHOTO_EXTS)}) in {folder}")
     out = (args.out or folder / "highlights.mp4").expanduser()
+    if out.resolve() in {f.resolve() for f in [*files, *photos]}:
+        sys.exit(f"{out.name} is one of your own clips: choose another name for the reel")
     work = folder / C.OUTPUT_DIR  # cache/ and report/; an old .reel_cache/ is left alone
 
     if args.preset:
@@ -279,8 +280,7 @@ def styled(args, folder: Path, clips: list, people, out: Path, work: Path) -> No
     p.gauge, p.units, p.lettering = p.gauge if args.gauge == "auto" else args.gauge, args.units, args.lettering
     p.clip_audio = p.clip_audio if args.clip_audio is None else args.clip_audio
     saved = work / "project.json"
-    if saved.exists():                                        # it may hold edits made in the app
-        saved.replace(work / "project.previous.json")
+    set_aside(work)                                           # it may hold edits made in the app
     p.save(saved)
     by_name = {c.path.name: c for c in clips}
     picks = [Pick(by_name[c.source], c.start, c.dur, c.score, c.why, speed=source_span(c) / c.dur if c.kind == "video" else 1.0) for c in p.cuts]

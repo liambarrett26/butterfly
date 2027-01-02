@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from . import config as C
-from .analyse import Clip, cache_path, probe
+from .analyse import Clip, cache_path, probe, read_cache, write_cache
 from .vision import classic_metrics, water_colour
 
 # timestamps in file names: IMG_20261010_123526, PXL_20261010_123526123, 2026-10-10 12.35.26
@@ -95,14 +95,14 @@ def analyse_photo(path: Path, scorer, cache_dir: Path, tag: str, refresh: bool =
     """Quality metrics + CLIP for one photo, cached like a clip. `created` is set by assign_times."""
     cache = cache_path(path, cache_dir, tag)
     clip = Clip(path, 0.0, datetime.min, False, 0.0, kind="photo")
-    if cache.exists() and not refresh:
-        z = np.load(cache, allow_pickle=False)
+    z = None if refresh else read_cache(cache)
+    if z is not None and "__meta__" in z:
         meta = json.loads(str(z["__meta__"]))
-        clip.feats = {k[2:]: z[k] for k in z.files if k.startswith("f_")}
-        if "emb" in z.files:
+        clip.feats = {k[2:]: z[k] for k in z if k.startswith("f_")}
+        if "emb" in z:
             clip.emb_t, clip.emb = z["emb_t"], z["emb"]
         clip.size, clip.info, clip.notes = tuple(meta["size"]), meta["info"], meta["notes"] + ["cached"]
-        clip.sig = z["sig"] if "sig" in z.files else None
+        clip.sig = z["sig"] if "sig" in z else None
         return clip
 
     im, exif = open_photo(path)
@@ -120,13 +120,12 @@ def analyse_photo(path: Path, scorer, cache_dir: Path, tag: str, refresh: bool =
     if people is not None:
         clip.feats.update(people.detect(frame))
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
     arrays = {f"f_{k}": v for k, v in clip.feats.items()}
     arrays["sig"] = clip.sig
     if clip.emb is not None:
         arrays["emb_t"], arrays["emb"] = clip.emb_t, clip.emb
     meta = json.dumps({"size": list(clip.size), "info": clip.info, "notes": clip.notes})
-    np.savez_compressed(cache, __meta__=np.array(meta), **arrays)
+    write_cache(cache, __meta__=np.array(meta), **arrays)
     return clip
 
 

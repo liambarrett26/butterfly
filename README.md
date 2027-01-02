@@ -388,7 +388,7 @@ done. Fixes and tuning in between are patch releases.
 
 ### Verified
 
-Tested end-to-end on synthetic clips with injected telemetry (135 / 135 checks
+Tested end-to-end on synthetic clips with injected telemetry (158 / 158 checks
 passing, also in CI):
 
 | Situation | Expected | Result |
@@ -560,6 +560,9 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
   - Real use: damaged files are left out and named, missing clips are marked, a
     folder of photos makes a reel, choices made by hand survive a new take, locked
     cuts stay exactly as they were, and edits say whether they are saved.
+  - Nothing chosen by hand is lost: changes made while a new take is being cut are
+    carried onto it, an edit that can't be read is set aside first, and a damaged
+    cache is simply made again. The CLI refuses to write over one of your clips.
   - Reels never replay footage. When there are fewer good moments than the length
     asked for, the reel is shorter and says so, with a button to fill it anyway.
   - 4K exports take about half the time, and so does choosing and framing cuts.

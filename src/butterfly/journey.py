@@ -46,21 +46,20 @@ def clean(gps: tuple[np.ndarray, np.ndarray], dur: float) -> dict | None:
 @lru_cache(maxsize=256)
 def _track(path: str, stamp: int) -> dict | None:
     from .engine import info_of
+    from .analyse import read_cache, write_cache
     from .gpmf import load_gps
     p = Path(path)
     if p.suffix.lower() in C.PHOTO_EXTS:
         return None
     cache = p.parent / C.OUTPUT_DIR / "cache" / f"{p.name}_{stamp}_gps1.npz"
-    if cache.exists():
-        with np.load(cache) as z:
-            return {k: z[k] for k in z.files} or None
-    gps = load_gps(p)
-    tr = clean(gps, info_of(p)["dur"]) if gps is not None else None
+    if (z := read_cache(cache)) is not None:
+        return z or None
     try:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(cache, **(tr or {}))
-    except OSError:
-        pass
+        gps = load_gps(p)
+    except Exception:                                    # noqa: BLE001 - odd telemetry: no gauges for this clip
+        gps = None
+    tr = clean(gps, info_of(p)["dur"]) if gps is not None else None
+    write_cache(cache, **(tr or {}))
     return tr
 
 

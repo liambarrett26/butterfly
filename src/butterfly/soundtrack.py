@@ -447,6 +447,20 @@ def master(x: np.ndarray, target: float = -14.0, ceiling: float = -2.5) -> np.nd
     return out.astype(np.float32)
 
 
+def true_peak(x: np.ndarray) -> float:
+    """The highest level between samples too, as a player's converter would reach."""
+    from scipy.signal import resample_poly
+    return float(np.abs(resample_poly(x, 4, 1, axis=0)).max()) if len(x) else 0.0
+
+
+def soften(x: np.ndarray, top: float) -> np.ndarray:
+    """Turn down only the moments that go above `top`, smoothly."""
+    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+    n = int(.01 * SR) | 1
+    need = maximum_filter1d(np.maximum(np.abs(x).max(1) / max(top * .97, 1e-6), 1.0), 2 * n + 1, mode="nearest")
+    return (x / uniform_filter1d(need, n, mode="nearest")[:, None]).astype(np.float32)
+
+
 def _decay(x: np.ndarray, k: float, block: int = 64) -> np.ndarray:
     """Running maximum that falls away exponentially (k per sample), worked out in blocks."""
     n = -(-len(x) // block)

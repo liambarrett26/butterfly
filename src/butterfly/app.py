@@ -41,13 +41,12 @@ from . import config as C
 from . import director, journey, looks
 from .engine import Cancelled, FrameCache, info_of, light, music_for, render_project, render_still, source_span
 from .proxies import Proxies
-from .project import ASPECTS, LETTERING, LOOKS, RAMPS, STYLES, TRANSITIONS, Cut, Project
+from .project import ASPECTS, LETTERING, LOOKS, RAMPS, STYLES, TRANSITIONS, Cut, Project, set_aside
 from .soundtrack import SR, VIBES, compose
 
 WEB = Path(__file__).parent / "web"
 DRAFT_RES = 480
 PHOTOS = "Butterfly photos"                              # a folder of their own, so they never count as footage
-VERSIONS = 30                                            # earlier edits kept per folder
 RECENT = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "butterfly" / "recent.json"
 
 
@@ -68,6 +67,23 @@ def standing_in(p: Project, folder: Path) -> Project:
         if not (folder / c.source).is_file():
             c.source, c.kind, c.move, c.text, c.grade, c.fit = f"{C.OUTPUT_DIR}/{card.name}", "photo", "none", "Missing clip", {}, "fill"
     return q
+
+
+def folders_inside(path: Path, deep: int = 3, most: int = 400) -> list[str]:
+    """Folders with videos somewhere inside one that has none: a camera card keeps them in DCIM/100GOPRO."""
+    from .cli import find_videos
+    found, todo, seen = [], [(path, 0)], 0
+    while todo and len(found) < 8 and seen < most:
+        d, k = todo.pop(0)
+        seen += 1
+        try:
+            if k and find_videos(d):
+                found.append(str(d))
+            elif k < deep:
+                todo += [(x, k + 1) for x in sorted(d.iterdir()) if x.is_dir() and not x.name.startswith(".") and x.name != PHOTOS]
+        except OSError:
+            continue
+    return found
 
 
 def check_song(path: str) -> None:
@@ -109,6 +125,7 @@ class Studio:
         self.samples = Path(tempfile.mkdtemp(prefix="butterfly_samples_"))
         atexit.register(shutil.rmtree, self.samples, True)
         self.sample_lock = threading.Lock()
+        self.measured: dict[str, dict] = {}              # what a cut said before it was measured: id -> values
         self.stale: dict[str, bool] = {}                 # cuts to measure again: id -> from scratch?
         self.thumb_slots = threading.Semaphore(4)
         self.proxies = Proxies(lambda: bool(self.job["kind"] or self.queue))
@@ -121,6 +138,8 @@ class Studio:
         with self.lock:
             if kind in ("open", "make", "draft"):        # these make earlier drafts pointless
                 self.queue = [q for q in self.queue if q[0] != "draft" and q[0] != kind]
+                if kind != "draft":
+                    self.error = ""
                 if self.job["kind"] == "draft" or kind == "open":
                     self.cancel.set()
             self.queue.append((kind, args))
@@ -173,7 +192,7 @@ class Studio:
         files, photos = find_videos(path), find_photos(path)
         if not files and not photos:
             with self.lock:
-                self.inside = [str(d) for d in sorted(path.iterdir()) if d.is_dir() and not d.name.startswith(".") and d.name != PHOTOS and find_videos(d)][:8]
+                self.inside = folders_inside(path)
             raise ValueError(f"No videos or photos in “{path.name}” itself." + (" Choose one of the folders inside it." if self.inside else ""))
         with self.lock:
             if self.cancel.is_set():                     # left again before it began
@@ -226,46 +245,54 @@ class Studio:
                 self.trip = trip
 
     def _do_make(self, opts: dict) -> None:
-        if not self.clips:
+        folder = self.folder
+        clips = [c for c in self.clips if c.path.is_file()]
+        if not self.clips or folder is None:
             return
-        before = self.project
-        now = {"style": before.style, "aspect": before.aspect, "length": before.length, "seed": before.music["seed"]} if before else {}
-        o = {**now, **self.make_opts, **opts}
-        keep = o.pop("keep", False) and self.project or None
-        music = dict(o.pop("music", {}) or {})
-        same = before is not None and o.get("style") == before.style
-        if before:                                       # the song, its level, or silence were chosen: only the vibe follows the style
-            music = {k: v for k, v in before.music.items() if k not in ("seed", "bpm") and (same or before.music["mode"] == "file" or k != "vibe")}
-        allowed = {k: o[k] for k in ("length", "style", "aspect", "photos", "title", "seed") if o.get(k) is not None}
-        allowed["fill"] = bool(o.pop("fill", False))
-        self.make_opts = {k: v for k, v in allowed.items() if k not in ("title", "fill")}
-        p = director.make(self.clips, self.folder, music=music, keep=keep, people=self.models[3], progress=self.tell, **allowed)
-        if not p.cuts:
-            raise ValueError("There is nothing here to make a reel from")
-        p = Project.from_dict(p.to_dict())               # same checks as edits from the window
-        with self.lock:
-            if before:                                   # choices about the whole reel outlive a new take
-                before = self.project
-                for k in ("title", "subtitle", "units", "lettering", "logo", "ending", "auto_colour", "look_amount", "clip_audio"):
-                    setattr(p, k, getattr(before, k))
-                if same:
-                    p.look, p.punch = before.look, before.punch
-                if same or before.gauge != "off":
-                    p.gauge = before.gauge
-                self.keep_version(before)
-            self.project, self.rev = p, self.rev + 1
-            p.save(self.folder / C.OUTPUT_DIR / "project.json")
+        if not clips:
+            raise ValueError("The clips can't be found in the folder any more")
+        for left in (2, 1, 0):                           # again if the format, the music or a lock changed meanwhile
+            before = self.project
+            now = {"style": before.style, "aspect": before.aspect, "length": before.length, "seed": before.music["seed"]} if before else {}
+            o = {**now, **self.make_opts, **opts}
+            keep = before if o.pop("keep", False) or before and any(c.locked for c in before.cuts) else None
+            music = dict(o.pop("music", {}) or {})
+            same = before is not None and o.get("style") == before.style
+            if before:                                   # the song, its level, or silence were chosen: only the vibe follows the style
+                music = {k: v for k, v in before.music.items() if k not in ("seed", "bpm") and (same or before.music["mode"] == "file" or k != "vibe")}
+            allowed = {k: o[k] for k in ("length", "style", "aspect", "photos", "title", "seed") if o.get(k) is not None}
+            allowed["fill"] = bool(o.pop("fill", False))
+            p = director.make(clips, folder, music=music, keep=keep, people=self.models[3], progress=self.tell, **allowed)
+            if not p.cuts:
+                raise ValueError("There is nothing here to make a reel from")
+            p = Project.from_dict(p.to_dict())           # same checks as edits from the window
+            with self.lock:
+                if self.cancel.is_set() or folder != self.folder:
+                    raise Cancelled
+                after = self.project
+                wants = lambda q: (q.aspect, q.music, [vars(c) for c in q.cuts if c.locked])
+                if before and after is not before and wants(after) != wants(before):
+                    if after.aspect != before.aspect:
+                        opts = {**opts, "aspect": after.aspect}
+                    if left:
+                        continue
+                if after:                                # choices about the whole reel outlive a new take
+                    for k in ("title", "subtitle", "units", "lettering", "logo", "ending", "auto_colour", "look_amount", "clip_audio"):
+                        setattr(p, k, getattr(after, k))
+                    if same:
+                        p.look, p.punch = after.look, after.punch
+                    if same or after.gauge != "off":
+                        p.gauge = after.gauge
+                set_aside(folder / C.OUTPUT_DIR, after)
+                p.save(folder / C.OUTPUT_DIR / "project.json")
+                self.make_opts = {k: v for k, v in allowed.items() if k not in ("title", "fill")}
+                self.project, self.rev = p, self.rev + 1
+                self.stale = {}
+            break
         self.put("draft")
 
     def keep_version(self, p: Project) -> None:
-        """Put an edit aside before it is replaced, so it can be brought back another day."""
-        place = self.folder / C.OUTPUT_DIR / "versions"
-        try:
-            p.save(place / f"{int(time.time() * 1000)}.json")
-            for old in sorted(place.glob("*.json"))[:-VERSIONS]:
-                old.unlink()
-        except OSError:
-            pass
+        set_aside(self.folder / C.OUTPUT_DIR, p)
 
     def versions(self) -> list[dict]:
         """Earlier edits of this folder, newest first."""
@@ -309,6 +336,12 @@ class Studio:
                     if c.source not in known:
                         raise ValueError(f"no file {c.source}")
                     continue                             # it went missing: the rest of the reel can still be edited
+            old = {c.id: c for c in self.project.cuts}
+            if snap:
+                director.snap(p, {c.id for c in p.cuts if c.id not in old or abs(old[c.id].dur - c.dur) > .005} if m == was else None)
+            for c in p.cuts:
+                if not (self.folder / c.source).is_file():
+                    continue
                 if c.kind == "video":                    # stay inside the clip
                     limit = info_of(self.folder / c.source)["dur"] - .05
                     span = source_span(c)
@@ -316,24 +349,22 @@ class Studio:
                         c.speed, c.ramp = max(c.speed * limit / span, .1), "none"
                         span = source_span(c)
                     c.start = min(c.start, max(limit - span, 0))
-            old = {c.id: c for c in self.project.cuts}
-            if snap:
-                director.snap(p, {c.id for c in p.cuts if c.id not in old or abs(old[c.id].dur - c.dur) > .005} if m == was else None)
-            for c in p.cuts:
-                if not (self.folder / c.source).is_file():
-                    continue
                 o = old.get(c.id)
                 if o and o.source == c.source and o.grade:
-                    c.grade, c.focus = o.grade, o.focus  # measured here; the window's copy may be older
+                    c.grade, c.focus, c.head, c.mark = o.grade, o.focus, o.head, o.mark      # measured here; the window's copy may be older
+                    for k, v in self.measured.get(c.id, {}).items():     # and so may these, unless they were set by hand
+                        if getattr(c, k) == v:
+                            setattr(c, k, getattr(o, k))
                 if (o and o.source != c.source) or not c.grade:
                     self.stale[c.id] = True
-                elif o is None or abs(o.start - c.start) > .3 or o.fit != c.fit or p.aspect != self.project.aspect or abs(o.dur - c.dur) > .3:
+                elif o is None or abs(o.start - c.start) > .3 or o.fit != c.fit or p.aspect != self.project.aspect or abs(o.dur - c.dur) > .3 \
+                        or (o.speed, o.ramp) != (c.speed, c.ramp):
                     self.stale.setdefault(c.id, False)
             was_cuts = self.project.cuts
             if was_cuts and abs(p.total - self.project.total) > .01:
                 p.asked = 0.0                            # the length is now whatever was made by hand
             for a, b in ((p.cuts[:1], was_cuts[:1]), (p.cuts[-1:], was_cuts[-1:])):    # title and logo look for room in the first and last cut
-                if a and [c.id for c in a] != [c.id for c in b]:
+                if a and ([c.id for c in a] != [c.id for c in b] or (p.lettering, bool(p.subtitle)) != (self.project.lettering, bool(self.project.subtitle))):
                     self.stale.setdefault(a[0].id, False)
             self.project, self.rev = p, self.rev + 1
             self.make_opts = {}                          # the edit itself now says which format and style
@@ -347,20 +378,25 @@ class Studio:
         if p is None or not p.cuts:
             return
         by_name = {c.path.name: c for c in self.clips}
-        for c in p.cuts:
+        q = copy.deepcopy(p)                             # measured on a copy: the window must not see half of it
+        for c, own in zip(q.cuts, p.cuts):
             if (c.id in todo or not c.grade) and (folder / c.source).is_file():
-                roll, turn, vol, auto = c.roll, c.turn, c.volume, bool(c.sway)
-                director.finish(c, by_name.get(c.source), p, self.models[3] if self.models else None)
+                was = {k: getattr(own, k) for k in ("roll", "turn", "volume", "sway")}
+                director.finish(c, by_name.get(c.source), q, self.models[3] if self.models else None)
                 if c.id in todo and not todo[c.id]:      # a trim keeps hand-set levels
-                    c.volume = vol
-                    if not auto:
-                        c.roll, c.turn, c.sway = roll, turn, []
+                    c.volume = was["volume"]
+                    if not was["sway"]:
+                        c.roll, c.turn, c.sway = was["roll"], was["turn"], []
                 with self.lock:
-                    if p is self.project:            # else a newer edit still needs it
+                    if p is self.project:                # else a newer edit still needs it
+                        self.measured[c.id] = was
+                        for k in ("grade", "focus", "head", "mark", *was):
+                            setattr(own, k, getattr(c, k))
                         self.stale.pop(c.id, None)
                 self.tell(0, "Grading and framing")
         with self.lock:
-            p.save(folder / C.OUTPUT_DIR / "project.json")
+            if p is self.project:
+                p.save(folder / C.OUTPUT_DIR / "project.json")
         out = folder / C.OUTPUT_DIR / "draft.mp4"
         render_project(standing_in(p, folder), out, DRAFT_RES, self.tell, draft=True, cache=self.cache, cancel=self.cancel)
         with self.lock:
@@ -658,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and origin not in (f"http://{h}:{host[-1]}" for h in ("127.0.0.1", "localhost")):
             return False
-        cookie = re.search(r"(?:^|;\s*)butterfly=([\w-]+)", self.headers.get("Cookie") or "")
+        cookie = re.search(rf"(?:^|;\s*)butterfly_{self.server.server_address[1]}=([\w-]+)", self.headers.get("Cookie") or "")
         return bool(cookie) and hmac.compare_digest(cookie.group(1), self.key)
 
     def _file(self, path: Path, ctype: str | None = None, cache: bool = False) -> None:
@@ -704,7 +740,7 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         st = self.studio
         if u.path == "/" and "k" in q and hmac.compare_digest(q["k"].encode(), self.key.encode()):
-            return self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": f"butterfly={self.key}; HttpOnly; SameSite=Strict; Path=/"})
+            return self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": f"butterfly_{self.server.server_address[1]}={self.key}; HttpOnly; SameSite=Strict; Path=/"})
         if not self._allowed():
             return self._send(403, "Open Butterfly with the address it printed in the terminal.".encode(), "text/plain; charset=utf-8")
         try:

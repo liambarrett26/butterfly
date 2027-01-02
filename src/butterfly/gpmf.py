@@ -42,8 +42,9 @@ def _numbers(kind: str, size: int, repeat: int, data: bytes, layout: str = "") -
     if kind not in TYPES or not size:
         return None
     t = np.dtype(TYPES[kind])
-    x = np.frombuffer(data, t).astype(float)
-    return x.reshape(repeat, -1) if repeat and size % t.itemsize == 0 else None
+    if not repeat or size % t.itemsize:
+        return None
+    return np.frombuffer(data, t).astype(float).reshape(repeat, -1)
 
 
 def parse(payload: bytes) -> dict[str, np.ndarray]:

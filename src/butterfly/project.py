@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import uuid
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -136,6 +137,24 @@ class Project:
     @classmethod
     def load(cls, path: Path) -> "Project":
         return cls.from_dict(json.loads(Path(path).read_text()))
+
+
+VERSIONS = 30                           # earlier edits kept per folder
+
+
+def set_aside(work: Path, p: Project | None = None) -> None:
+    """Keep an edit (by default the one saved in this work folder) among its earlier versions, before another replaces it."""
+    saved, place = work / "project.json", work / "versions"
+    try:
+        if p is None and not saved.exists():
+            return
+        place.mkdir(parents=True, exist_ok=True)
+        f = place / f"{int(time.time() * 1000)}.json"
+        f.write_bytes(saved.read_bytes()) if p is None else p.save(f)
+        for old in sorted(place.glob("*.json"))[:-VERSIONS]:
+            old.unlink()
+    except OSError:
+        pass
 
 
 def _coerce(v, like, name: str):

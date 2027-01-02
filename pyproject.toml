@@ -13,7 +13,6 @@ authors = [{ name = "Liam Barrett" }]
 # The exact pins below (numpy 2.5, scipy 1.18, librosa 1.0) need Python 3.12+.
 requires-python = ">=3.12"
 dependencies = [
-    "telemetrik==0.1.0",
     "numpy==2.5.4",
     "scipy==1.18.1",
     "matplotlib==3.11.2",

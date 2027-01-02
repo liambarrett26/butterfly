@@ -80,7 +80,7 @@ function send() {
   clearTimeout(sendTimer);
   sendTimer = setTimeout(deliver, 350);
 }
-const payload = () => ({project: P, snap: $("snap").checked && !!send.snap, base: localRev < 0 ? undefined : localRev});
+const payload = () => ({project: clone(P), snap: $("snap").checked && !!send.snap, base: localRev < 0 ? undefined : localRev});
 let onTheWay = null;
 async function deliver() {                                // one at a time, each built on the one before
   clearTimeout(sendTimer);
@@ -88,7 +88,7 @@ async function deliver() {                                // one at a time, each
   const n = sending, body = payload(), from = agreed;
   send.snap = false;
   onTheWay = api("/api/project", body).then(r => {
-    localRev = r.rev; lost = false; agreed = body.project = clone(body.project);
+    localRev = r.rev; lost = false; agreed = body.project;
     if (n === sending) sending = 0; else { clearTimeout(sendTimer); sendTimer = setTimeout(deliver, 350); }
   }).catch(e => {
     if (e.offline) { lost = true; send.snap = send.snap || body.snap; sendTimer = setTimeout(deliver, 2500); return; }
@@ -310,7 +310,7 @@ const PANES = {
   cut: ["Cut", () => {
     const c = selected();
     if (!c) return [hint("Click a cut in the timeline to trim it, swap it or change how it joins.")];
-    const i = P.cuts.indexOf(c), set = (k, v, g) => change(p => p.cuts[i][k] = v, {group: g && g + c.id});
+    const i = P.cuts.indexOf(c), its = p => p.cuts.find(x => x.id === c.id) || {}, set = (k, v, g) => change(p => its(p)[k] = v, {group: g && g + c.id});
     const m = moments.find(x => x.source === c.source);
     return [
       h3(`Cut ${i + 1} of ${P.cuts.length}`), hint(`${c.source} · ${mmss(c.start)}`),
@@ -326,10 +326,10 @@ const PANES = {
       slider("Length", c.dur, .5, 8, .1, v => v.toFixed(1) + "s", v => { send.snap = true; set("dur", v, "dur"); }),
       c.kind === "video" ? slider("Speed", c.speed, .25, 4, .05, v => v.toFixed(2) + "×", v => set("speed", v, "speed")) : null,
       c.kind === "video" ? select("Speed ramp", c.ramp, {none: "None", in: "Rush in", out: "Rush out", punch: "Rush in and out"}, v => set("ramp", v)) : null,
-      i ? select("Joins with", c.transition, NAMES, v => change(p => Object.assign(p.cuts[i], {transition: v, tdur: {cut: 0, fade: .55, dip: .9, leak: .8}[v] ?? .42}))) : null,
+      i ? select("Joins with", c.transition, NAMES, v => change(p => Object.assign(its(p), {transition: v, tdur: {cut: 0, fade: .55, dip: .9, leak: .8}[v] ?? .42}))) : null,
       select("Camera", c.move, {none: "Still", in: "Push in", out: "Pull out", left: "Drift left", right: "Drift right"}, v => set("move", v)),
       select("Framing", c.fit, {auto: "Automatic", fill: "Fill and follow", fit: "Show everything"}, v => set("fit", v)),
-      c.kind === "video" ? slider("Level", c.roll, -15, 15, .5, v => v.toFixed(1) + "°", v => change(p => Object.assign(p.cuts[i], {roll: v, sway: []}), {group: "roll" + c.id})) : null,
+      c.kind === "video" ? slider("Level", c.roll, -15, 15, .5, v => v.toFixed(1) + "°", v => change(p => Object.assign(its(p), {roll: v, sway: []}), {group: "roll" + c.id})) : null,
       c.kind === "video" ? slider("Sound", c.volume, 0, 3, .1, pct, v => set("volume", v, "vol")) : null,
       text("Caption", c.text, v => set("text", v, "text"), "None"),
       hint(reasons(c.why) ? "Picked for " + reasons(c.why) + "." : ""),
@@ -429,7 +429,7 @@ function drawPane() {
   else if (at >= 0 && drawPane.tab === tab) $("pane").querySelectorAll("button,input,select,[tabindex]")[at]?.focus({preventScroll: true});
   drawPane.tab = tab;
 }
-const song = path => path && reshape(p => Object.assign(p.music, {mode: "file", path: path.trim(), start: 0}));
+const song = raw => { const path = raw.trim().replace(/^["']|["']$/g, ""); return path && reshape(p => Object.assign(p.music, {mode: "file", path, start: 0})); };
 let making = {};                                            // what was just asked for, until it arrives
 const wanted = () => { const n = making.length || (state.short > total() + 1 ? state.short : total()); return [15, 30, 45, 60, 90].find(s => Math.abs(n - s) < 3); };
 const remake = attempt(async o => {
@@ -626,7 +626,7 @@ async function tick() {
     state = await api("/api/state");
     if (tick.off) { tick.off = lost = false; $("toast").hidden = true; }
     const j = state.job, busy = j.kind === "open" || (j.kind === "make" && !P) || (!state.project && state.queued.length);
-    if (state.error && state.error !== tick.error) { toast(state.error); if (!state.project) { homeOpen = false; opening = false; await home(); } }
+    if (state.error && state.error !== tick.error) { toast(state.error); if (!state.project || opening) { homeOpen = !!state.project; opening = false; await home(); } }
     tick.error = state.error;
     if (state.project && !sending && state.folder && !busy && state.rev !== -1 && (localRev === -1 || state.rev === localRev || state.rev > localRev)) {
       if (state.job.kind !== "make" && !state.queued.includes("make")) making = {};
@@ -642,6 +642,7 @@ async function tick() {
     }
     if (busy || (opening && !state.project)) {
       if (!homeOpen) show("busy");
+      if (j.kind === "open") { undo = []; redo = []; }
       moments = []; lastFolder = "";
       if (j.kind === "make") firstLook = true;
       $("busyBar").parentNode.classList.toggle("wait", j.share < .01);
@@ -687,6 +688,7 @@ async function tick() {
     return el("button", {title: {"16:9": "Widescreen", "9:16": "Phone, Reels and Shorts", "1:1": "Square", "4:5": "Feed"}[a], onclick: () => change(p => p.aspect = a)}, el("i", {style: {width: w * k + "px", height: h * k + "px"}}), a); }));
   for (const b of $("aspect").children) b.dataset.v = b.textContent;
   state = await api("/api/state");
-  tick.error = state.error;                                // already shown before this page was loaded
-  if (state.folder || state.queued.length || state.job.kind) { opening = !state.project; tick(); } else { await home(); tick(); }
+  const failed = state.error && !state.project && !state.job.kind && !state.queued.length;
+  if (!failed) tick.error = state.error;                   // already shown before this page was loaded
+  if (!failed && (state.folder || state.queued.length || state.job.kind)) { opening = !state.project; tick(); } else { await home(); tick(); }
 })().catch(e => toast(e.message));

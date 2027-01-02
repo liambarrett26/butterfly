@@ -556,6 +556,10 @@ def words(text: str, sub: str, font: str, w: int, h: int, small: bool, heavy: bo
         d.text((w / 2, y + lh / 2), r, font=f, fill=255, anchor="mm", stroke_width=round(size * .022) if heavy else 0, stroke_fill=255)
         y += lh
     for line in subs:                                             # letter-spaced, under the title
+        if any(ord(ch) > 0x58F for ch in line):                   # scripts whose letters join, or that have no capitals
+            d.text((w / 2, y + short * .04), line, font=sf, fill=255, anchor="mm")
+            y += sh
+            continue
         x = (w - spaced(line)) / 2
         for ch in line:
             d.text((x, y + short * .04), ch, font=sf, fill=255, anchor="lm")
@@ -680,6 +684,8 @@ def mix_audio(p: Project, folder: Path, music: S.Music | None) -> np.ndarray:
         want = c.dur + pre + post
         if steady:
             x = _clip_sound(str(path), max(src0, 0), want).copy()
+            if src0 < 0:                                          # the picture waits on its first frame: so does the sound
+                x = np.concatenate([np.zeros((int(-src0 * S.SR), 2), np.float32), x])[: int(want * S.SR)]
         else:                                                     # resample along the ramp: pitch rides the speed
             t = np.arange(int(want * S.SR)) / S.SR - pre
             st = source_times(c, t)
@@ -1037,8 +1043,14 @@ def _sound(p: Project, folder: Path, path: Path, cache: FrameCache | None = None
         path.write_bytes(cache.sound[1])
         return path
     wav = path.with_suffix(".wav")
-    wavfile.write(wav, S.SR, mix_audio(p, folder, music_for(p)))
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-c:a", "aac", "-b:a", "256k", str(path)], check=True, capture_output=True)
+    mix = mix_audio(p, folder, music_for(p))
+    for _ in range(3):                                            # AAC can overshoot: turn down by what it adds above -1 dB
+        wavfile.write(wav, S.SR, mix)
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-c:a", "aac", "-b:a", "256k", str(path)], check=True, capture_output=True)
+        over = S.true_peak(S.load_audio(path)) / 10 ** (-1 / 20)
+        if over <= 1:
+            break
+        mix = S.soften(mix, S.true_peak(mix) / over)
     if cache is not None:
         cache.sound = (key, path.read_bytes())
     return path
