@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import copy
 import hashlib
 import hmac
@@ -93,6 +94,21 @@ def check_song(path: str) -> None:
         raise ValueError(f"Can't read “{Path(path).name}” as a song")
 
 
+@contextlib.contextmanager
+def awake(wanted: bool):
+    """Keep a Mac from going to sleep in the middle of a long job. The screen may still turn off."""
+    p = None
+    if wanted and platform.system() == "Darwin" and shutil.which("caffeinate"):
+        with contextlib.suppress(OSError):
+            p = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        yield
+    finally:
+        if p:
+            p.terminate()
+            p.wait()
+
+
 class Studio:
     """Everything behind the window. One worker thread does the heavy work, newest request first."""
 
@@ -158,7 +174,8 @@ class Studio:
                 if kind != "draft":
                     self.error = ""
             try:
-                getattr(self, "_do_" + kind)(**args)
+                with awake(kind in ("open", "make", "export")):
+                    getattr(self, "_do_" + kind)(**args)
             except Cancelled:
                 pass
             except Exception as e:                       # noqa: BLE001 - shown in the window
@@ -392,8 +409,6 @@ class Studio:
                     c.volume = was["volume"]
                     if not was["sway"] and c.room == own.room == 1:     # a picture that steps back is never tilted
                         c.roll, c.turn, c.sway = was["roll"], was["turn"], []
-                if c.room < 1:
-                    was["move"] = own.move               # nor does it move
                 with self.lock:
                     if p is self.project:                # else a newer edit still needs it
                         self.measured[c.id] = was

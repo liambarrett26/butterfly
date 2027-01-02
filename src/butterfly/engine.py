@@ -308,7 +308,10 @@ def camera(c: Cut, iw: int, ih: int, t: float, kick: float, w: int, h: int) -> t
     """(scale, degrees, centre x, centre y): how a cut that fills the frame is shown at t seconds."""
     u = float(np.clip(t / max(c.dur, 1e-6), -.2, 1.2))
     z, dx = 1.0 + kick, 0.0
-    if c.move in ("in", "out"):
+    still = c.kind == "video" and c.room < 1 and c.fit == "auto"     # stepped back to hold everyone: no slow move on top
+    if still:
+        pass
+    elif c.move in ("in", "out"):
         z *= 1 + ZOOM_MOVE * max(u if c.move == "in" else 1 - u, 0)
     elif c.move in ("left", "right"):
         z *= 1 + 2 * PAN_MOVE

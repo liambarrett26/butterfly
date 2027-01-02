@@ -307,7 +307,7 @@ def step_back(cut: Cut, seen: list, iw: int, ih: int, w: int, h: int) -> bool:
     need = 2 * max(max(centre(t) - a, b - centre(t)) for t, a, b in spans)
     shown = w / h * ih / iw                                        # share of the width a full-height crop shows
     cut.room = round(float(np.clip(shown / max(need, 1e-3), max(C.STEP_BACK_MOST, shown), .88)), 3)     # a sliver of a band looks like a mistake
-    cut.focus, cut.roll, cut.sway, cut.move = path, 0.0, [], "none"
+    cut.focus, cut.roll, cut.sway = path, 0.0, []                  # its slow move waits for a shape with room (see camera)
     return True
 
 
@@ -387,9 +387,8 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
         if len(frames) and people is not None:
             w, h = p.size(1080)
             mode, dw, dh = placement(cut, frames[0].shape[1], frames[0].shape[0], w, h)
-            move = cut.move
-            if mode == "fill" and step_back(cut, [(0.0, people.boxes(np.ascontiguousarray(frames[0]))[0])], dw, dh, w, h):
-                cut.move = move                                    # a still picture needs its slow drift
+            if mode == "fill":
+                step_back(cut, [(0.0, people.boxes(np.ascontiguousarray(frames[0]))[0])], dw, dh, w, h)
         return cut
     i, span = info_of(path), source_span(cut)
     w, h = p.size(1080)
@@ -420,7 +419,7 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
             faces = [(a * cut.dur, people.boxes(np.ascontiguousarray(f))[0]) for a, f in zip(at, frames)]
             whole_faces(cut, faces, dw, dh, w, h)
             step_back(cut, faces, dw, dh, w, h)
-    if check:
+    if check and cut.room == 1:
         keep_heads(cut, [(a * cut.dur, _heads(np.ascontiguousarray(f), people)) for a, f in zip(at, frames)], dw, dh, w, h)
     cut.mark = []
     if p.logo and people is not None and p.cuts and cut is p.cuts[-1]:

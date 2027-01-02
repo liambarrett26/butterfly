@@ -237,7 +237,7 @@ async function versions() {
   const list = await api("/api/versions"), d = $("dlg");
   d.replaceChildren(el("h2", {textContent: "Earlier versions"}), hint(list.length ? "Every time Butterfly remakes the reel, the one before is kept here." : "Nothing yet. When you change style or try another take, the reel you had is kept here."),
     el("div", {className: "vers"}, ...list.map(v => el("button", {onclick: attempt(async () => { d.close(); undo.push(clone(P)); redo = []; await api("/api/restore", {name: v.name}); localRev = -1; tick(); })},
-      el("i", {}, ...v.shots.map(c => el("img", {src: thumb(c, c.start + .5, 160), alt: ""}))), el("span", {}, el("b", {textContent: `${v.style} · ${mmss(v.length)} · ${v.aspect}`}), el("small", {textContent: ago(v.at)}))))),
+      el("i", {}, ...v.shots.map(c => el("img", {src: thumb(c, c.start + .5, 160), alt: ""}))), el("span", {}, el("b", {textContent: `${v.style} · ${mmss(v.length)} · ${v.aspect}`}), el("small", {textContent: `${ago(v.at)}, ${new Date(v.at * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})}`}))))),
     el("div", {className: "btns"}, el("button", {textContent: "Close", onclick: () => d.close()})));
   d.showModal();
 }
@@ -616,6 +616,11 @@ async function home() {
   $("inside").replaceChildren(el("span", {textContent: "Videos found in"}), ...near.map(f => el("button", {textContent: f.split("/").pop(), title: f, onclick: () => open_(f)})));
   show("home");
 }
+const timeLeft = j => {                                    // while the clips are watched, once the pace is clear
+  if (j.kind !== "open" || !timeLeft.from || timeLeft.from.folder !== state.folder || j.share < timeLeft.from.share) { timeLeft.from = {folder: state.folder, share: j.share, at: Date.now()}; return ""; }
+  const spent = (Date.now() - timeLeft.from.at) / 1000, gone = j.share - timeLeft.from.share, left = spent / gone * (1 - j.share);
+  return spent < 8 || gone < .05 || left < 20 ? "" : left < 75 ? ", about a minute left" : `, about ${Math.round(left / 60)} minutes left`.replace("about 1 minutes", "about a minute");
+};
 const show = id => { for (const x of ["home", "busy", "editor"]) $(x).hidden = x !== id; $("projbar").hidden = id !== "editor"; if (id === "editor" && P) { drawLane(); drawWave(); } };
 
 let ticking = false, again = false, timer;
@@ -650,7 +655,7 @@ async function tick() {
       const files = state.files || [], done = new Set(state.done);
       if (files.length && tick.files !== files.join()) { tick.files = files.join(); $("reelstrip").replaceChildren(...files.slice(0, 48).map(f => { const i = el("i", {}); i.dataset.f = f; return i; })); }
       for (const i of $("reelstrip").children) if (done.has(i.dataset.f) && !i.className) { i.className = "in"; i.style.backgroundImage = `url("${thumb({source: i.dataset.f}, 3, 160)}")`; }
-      $("busyBar").style.width = 100 * j.share + "%"; $("busyMsg").textContent = j.kind === "make" ? j.msg : files.length && done.size ? `${done.size} of ${files.length} watched` : j.msg;
+      $("busyBar").style.width = 100 * j.share + "%"; $("busyMsg").textContent = (j.kind === "make" ? j.msg : files.length && done.size ? `${done.size} of ${files.length} watched` : j.msg) + timeLeft(j);
       const f = /^(?:Watching|Looking at) (.+)$/.exec(j.msg);
       if (f && f[1] !== tick.seen) { tick.seen = f[1]; $("busyThumb").style.backgroundImage = `url("${thumb({source: f[1]}, 3)}")`; }
     } else if (!state.project && !state.folder && $("home").hidden) await home();

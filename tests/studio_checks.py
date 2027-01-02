@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import http.client
 import json
@@ -306,7 +307,7 @@ def director_checks(clips, folder: Path) -> dict:
     one = apart2.focus[0][1]
     alone = min(abs(one - .34), abs(one - .66)) < half - .06
     pair, room = [(.33, .45, .12, .22), (.62, .5, .065, .12)], Cut("x", dur=2, focus=[[0.0, .33, .5]], roll=3.0)
-    stepped = director.step_back(room, [(t, pair) for t in (.5, 1.5)], 3414, 1920, 1080, 1920) and .55 < room.room < .9 and room.roll == 0
+    stepped = director.step_back(room, [(t, pair) for t in (.5, 1.5)], 3414, 1920, 1080, 1920) and .55 < room.room < .9 and room.roll == 0 and engine.camera(dataclasses.replace(room, move="in"), 3414, 1920, 0, 0, 1080, 1920)[0] == engine.camera(dataclasses.replace(room, move="in"), 3414, 1920, 2, 0, 1080, 1920)[0]
     near = Cut("x", dur=2, focus=[[0.0, .5, .5]])
     stays_full = not director.step_back(near, [(1.0, [(.44, .5, .08, .2), (.56, .5, .08, .2)])], 3414, 1920, 1080, 1920) and near.room == 1
     flat = np.full((1920, 3414, 3), 200, np.uint8)
