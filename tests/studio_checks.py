@@ -268,7 +268,11 @@ def director_checks(clips, folder: Path) -> dict:
     before_keep = lk.to_dict()
     held = next(c for c in director.make(clips, folder, length=12, style="chill", keep=lk).cuts if c.id == lk.cuts[2].id)
     stays = all(getattr(held, k) == v for k, v in ids2.items()) and lk.to_dict() == before_keep
-    far = director.make(clips, folder, length=60, style="calm")
+    allk = copy.deepcopy(far := director.make(clips, folder, length=60, style="calm"))
+    for c in allk.cuts:
+        c.locked = True
+    tight = director.make(clips, folder, length=10, style="sunny", keep=allk)
+    everyone = [c.id for c in tight.cuts] == [c.id for c in allk.cuts] and abs(tight.total - tight.length) < .02
     runs = [(a, b) for a, b in zip(far.cuts[1:-1], far.cuts[2:-1]) if a.source == b.source]
     onward = all(a.start < b.start for a, b in runs)
     for x in (far, director.make(clips, folder, length=45, style="sunny", fill=True)):
@@ -299,6 +303,7 @@ def director_checks(clips, folder: Path) -> dict:
         "director: no moment shown twice, never past a clip's end": all(apart) and all(inside),
         "director: never uses the drop": all(safe),
         "director: locked cuts survive a change of style": kept,
+        "director: every locked cut stays when the reel is made shorter": everyone,
         "director: changing one cut leaves the others alone": others < .16 or others,
         "director: a locked cut keeps its length, join, level and sound, and the edit it came from is untouched": stays,
         "director: one clip's neighbouring cuts play forwards": onward,

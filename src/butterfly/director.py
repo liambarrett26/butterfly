@@ -678,7 +678,9 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
             cut.move = ("in", "out")[k % 2] if calm and cut.dur > 1.6 else "none"
         cuts.append(cut)
     used = set()
-    for old in locked[: len(cuts)]:                                # locked cuts return to where they were
+    if len(locked) >= len(cuts):                                   # every lock is kept, even if the reel runs over its length
+        cuts, locked = locked, []
+    for old in locked:                                             # locked cuts return to where they were
         want = min([x.id for x in keep.cuts].index(old.id), len(cuts) - 1)
         j = min((i for i in range(len(cuts)) if i not in used), key=lambda i: abs(i - want))
         used.add(j)

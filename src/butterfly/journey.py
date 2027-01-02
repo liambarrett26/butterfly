@@ -227,7 +227,10 @@ def _extras(out: np.ndarray, r: dict, n: int, k: float, m: int, base: int, size:
         cv2.circle(plate, p, rr, 255, -1, cv2.LINE_AA)
     a = (plate.astype(np.float32) / 255 * k)[..., None]
     roi = roi * (1 - a) + cv2.GaussianBlur(roi, (0, 0), size * .05) * .62 * a
-    alt = _label(f"{int(round(r['alt'][n] * per_m)):,}", "BebasNeue-Regular.ttf", int(size * .2))
+    metres = float(r["alt"][n])
+    if -100 < metres < 0:                                          # GPS heights are loose by tens of metres: at sea they dip under it
+        metres = 0.0
+    alt = _label(f"{int(round(metres * per_m)):,}", "BebasNeue-Regular.ttf", int(size * .2))
     lab = _label(munit, "Poppins-SemiBold.ttf", int(size * .075))
     ink = np.zeros((ph, pw), np.float32)
     _paste(ink, alt, pw * .1, ph * .34)
