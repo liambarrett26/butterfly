@@ -1044,9 +1044,11 @@ def _sound(p: Project, folder: Path, path: Path, cache: FrameCache | None = None
         return path
     wav = path.with_suffix(".wav")
     mix = mix_audio(p, folder, music_for(p))
-    for _ in range(3):                                            # AAC can overshoot: turn down by what it adds above -1 dB
+    # AAC can overshoot: turn down by what it adds above -1 dB. Its noise substitution (PNS) is off because it makes every
+    # player decode different peaks out of wind and snow.
+    for _ in range(4):
         wavfile.write(wav, S.SR, mix)
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-c:a", "aac", "-b:a", "256k", str(path)], check=True, capture_output=True)
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-c:a", "aac", "-aac_pns", "0", "-b:a", "256k", str(path)], check=True, capture_output=True)
         over = S.true_peak(S.load_audio(path)) / 10 ** (-1 / 20)
         if over <= 1:
             break

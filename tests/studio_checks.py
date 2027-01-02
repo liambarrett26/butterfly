@@ -179,6 +179,17 @@ def engine_checks(tmp: Path) -> dict:
     ramp = np.linspace(0, 1, 256)[:, None].repeat(3, 1)
     dark = lambda g: float((looks.grade(ramp, g, "vivid", 1.0) @ looks.LUMA < 8 / 255).mean())
     ok["looks: a contrasty clip gets less extra contrast"] = dark({"lo": 0.0, "hi": 1.0, "med": .5, "wb": [1, 1, 1]}) < .6 * float((looks.style(ramp, "vivid") @ looks.LUMA < 8 / 255).mean())
+    # wind and snow: the encoded sound stays under -1 dB, and every player decodes the same thing
+    loud, real = soundtrack.master(np.random.default_rng(4).normal(0, .25, (8 * soundtrack.SR, 2))), engine.mix_audio
+    engine.mix_audio = lambda *a: loud
+    try:
+        aac = engine._sound(Project(folder=str(tmp), cuts=[]), tmp, tmp / "gusts.m4a")
+    finally:
+        engine.mix_audio = real
+    plain = np.frombuffer(run("ffmpeg", "-v", "error", "-i", str(aac), "-f", "f32le", "-"), np.float32).reshape(-1, 2)
+    again = soundtrack.load_audio(aac)
+    n, k = min(len(plain), len(again)), soundtrack.SR // 10
+    ok["engine: windy sound stays under -1 dB once encoded, and decodes the same every time"] = bool(soundtrack.true_peak(plain) < 10 ** (-.95 / 20) and np.abs(plain[k:n] - again[k:n]).max() < 1e-3)
     return ok
 
 
