@@ -114,7 +114,7 @@ def placement(c: Cut, sw: int, sh: int, w: int, h: int) -> tuple[str, int, int]:
     mode = c.fit
     if mode == "auto":
         keep = min((sw / sh) / (w / h), (w / h) / (sw / sh))          # share of the picture a crop keeps
-        mode = "fill" if keep > .6 or (sw > sh and h > w) else "fit"
+        mode = "fill" if keep > .6 or (sw > sh and h >= w) else "fit"
     k = max(w / sw, h / sh) if mode == "fill" else min(w / sw, h / sh)
     return mode, max(2, round(sw * k / 2) * 2), max(2, round(sh * k / 2) * 2)
 
@@ -354,6 +354,10 @@ def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: 
         x0, y0 = (fw - min(fw, w)) // 2, (fh - min(fh, h)) // 2
         fg = fg[y0:y0 + min(fh, h), x0:x0 + min(fw, w)]
         x1, y1 = (w - fg.shape[1]) // 2, (h - fg.shape[0]) // 2
+        if c.move in ("left", "right"):                            # the whole picture glides across its surround
+            x1 += int((u - .5) * (1 if c.move == "right" else -1) * min(.05 * w, max(2 * x1, .03 * w)))
+            a, b = max(-x1, 0), min(fg.shape[1], w - x1)
+            fg, x1 = fg[:, a:b], max(x1, 0)
         bg[y1:y1 + fg.shape[0], x1:x1 + fg.shape[1]] = fg
         return bg
     left, iw = strip or (0, iw)
@@ -532,23 +536,31 @@ def words(text: str, sub: str, font: str, w: int, h: int, small: bool, heavy: bo
         size = int(size * .9)
         f, rows = wrap(size)
     sf = face("Poppins-SemiBold.ttf", max(int(short * .034), 12))
-    lh = int(size * (.98 if caps else 1.16))
-    block = lh * len(rows) + (int(short * .065) if sub else 0)
+    small_px = max(int(short * .034), 12)
+    spaced = lambda s: sum(d.textlength(ch, font=sf) + short * .0075 for ch in s) - short * .0075
+    while sub and spaced(sub.upper()) > w * .9 and small_px > max(short * .026, 10):
+        small_px = int(small_px * .94)
+        sf = face("Poppins-SemiBold.ttf", small_px)
+    subs = [""] if sub else []
+    for word in sub.upper().split(" ") if sub else []:
+        t = (subs[-1] + " " + word).strip()
+        if subs[-1] and spaced(t) > w * .9:
+            subs.append(word)
+        else:
+            subs[-1] = t
+    subs = subs[:3]
+    lh, sh = int(size * (.98 if caps else 1.16)), int(short * .046)
+    block = lh * len(rows) + (int(short * .065) + sh * (len(subs) - 1) if sub else 0)
     y = h - int(short * .09) - block if small else (h - block) // 2
     for r in rows:
         d.text((w / 2, y + lh / 2), r, font=f, fill=255, anchor="mm", stroke_width=round(size * .022) if heavy else 0, stroke_fill=255)
         y += lh
-    if sub:
-        gap = short * .0075                                       # letter-spaced line under the title
-        up = sub.upper()
-        tw = sum(d.textlength(ch, font=sf) + gap for ch in up) - gap
-        if tw > w * .9:
-            d.text((w / 2, y + short * .04), sub, font=sf, fill=255, anchor="mm")
-        else:
-            x = (w - tw) / 2
-            for ch in up:
-                d.text((x, y + short * .04), ch, font=sf, fill=255, anchor="lm")
-                x += d.textlength(ch, font=sf) + gap
+    for line in subs:                                             # letter-spaced, under the title
+        x = (w - spaced(line)) / 2
+        for ch in line:
+            d.text((x, y + short * .04), ch, font=sf, fill=255, anchor="lm")
+            x += d.textlength(ch, font=sf) + short * .0075
+        y += sh
     box = im.getbbox()
     if not box:
         return None
@@ -574,11 +586,14 @@ def draw_glass(img: np.ndarray, block, t: float, dur: float) -> np.ndarray:
     h, w = a.shape
     shape = (np.clip(col[..., 0] / 255 * a, 0, 1) * 255).astype(np.uint8)
     rows = np.flatnonzero(shape.max(1) > 40)
-    gaps = np.flatnonzero(np.diff(rows) > 1)                           # the last line is the small one, when there is one
+    gaps = np.flatnonzero(np.diff(rows) > 1)                           # lines well under the first one's height are the small ones
     thick = min(img.shape[:2]) * .03
     cut = h
-    if len(gaps) and rows[-1] - rows[gaps[-1] + 1] < .5 * (rows[gaps[0]] - rows[0]):
-        cut = int(rows[gaps[-1]] + rows[gaps[-1] + 1]) // 2
+    lines = np.split(rows, gaps + 1)
+    for above, line in zip(lines, lines[1:]):
+        if len(line) < .5 * len(lines[0]) and all(len(x) < .5 * len(lines[0]) for x in lines if x[0] >= line[0]):
+            cut = int(above[-1] + line[0]) // 2
+            break
     y = min(y + int((1 - float(ease(min(t / .7, 1)))) * img.shape[0] * .022), img.shape[0] - h)
     out = cv2.convertScaleAbs(shade(img, block, k), alpha=1 - .10 * k)
     roi = out[y:y + cut, x:x + w].astype(np.float32)
@@ -619,7 +634,7 @@ def music_for(p: Project, synth: bool = True) -> S.Music | None:
         return None
     if m["mode"] == "file":
         return _song(str(Path(m["path"]).expanduser()), m["start"], round(length, 4))
-    return _composed(m["vibe"], round(length, 4), m["seed"]) if synth else S.grid(m["vibe"], length)
+    return _composed(m["vibe"], round(length, 4), m["seed"], m["bpm"]) if synth else S.grid(m["vibe"], length, m["bpm"])
 
 
 @lru_cache(maxsize=4)
@@ -628,8 +643,8 @@ def _song(path: str, start: float, length: float) -> S.Music:
 
 
 @lru_cache(maxsize=4)
-def _composed(vibe: str, length: float, seed: int) -> S.Music:
-    return S.compose(vibe, length, seed)
+def _composed(vibe: str, length: float, seed: int, bpm: float) -> S.Music:
+    return S.compose(vibe, length, seed, bpm)
 
 
 def _fade(x: np.ndarray, a: float, b: float) -> np.ndarray:
@@ -749,6 +764,9 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
     starts, total = frame_plan(p)
     font = LETTERING[p.lettering] or STYLES[p.style]["font"]
     title = words(p.title, p.subtitle, font, w, h, False, p.lettering == "glass") if p.title or p.subtitle else None
+    if title is not None:                                          # clear of whoever is in the opening shot
+        y = title[3] + int((p.cuts[0].head - .5) * h)
+        title = (*title[:3], min(max(y, 0), h - title[1].shape[0]))
     title_s = min(TITLE_S, total / FPS)
     if len(p.cuts) > 1 and p.cuts[0].dur >= 1.6:                 # the title belongs to the opening shot: gone before the first join
         title_s = min(title_s, p.cuts[0].dur - p.cuts[1].tdur / 2 - .2)
@@ -930,7 +948,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             shown = [i - 1, i] if half[i] else [i]
             cuts = [{k: v for k, v in vars(p.cuts[j]).items() if k not in ("id", "why", "score", "locked", "volume")} for j in shown]
             files = [(folder / p.cuts[j].source).stat().st_mtime_ns for j in shown]
-            over = (p.title, p.subtitle, font, p.lettering == "glass", title_s, lo) if title is not None and lo <= (title_s + .2) * FPS else None
+            over = (p.title, p.subtitle, font, p.lettering == "glass", title_s, p.cuts[0].head, lo) if title is not None and lo <= (title_s + .2) * FPS else None
             end = (total - lo, fade_n) if fade_n and hi > total - fade_n else None
             mark = (total - lo, logo_n) if logo_n and hi > total - logo_n else None
             return repr((str(folder), w, h, p.look, p.look_amount, p.auto_colour, font, half[i], [starts[j] - lo for j in shown], hi - lo, cuts, files, over, end, mark,

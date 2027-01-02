@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import platform
 import re
@@ -25,11 +26,11 @@ from . import soundtrack as S
 from .analyse import Clip
 from .colour import HDR_TRANSFERS, photo_to_srgb, to_reel, write_lut
 from . import logo
-from .engine import camera, info_of, light, matrix, placement, source_span, source_times
+from .engine import camera, info_of, light, matrix, placement, source_span, source_times, words
 from .looks import correct, measure
-from .project import STYLES, Cut, Project
+from .project import LETTERING, STYLES, Cut, Project
 from .score import why
-from .select_moments import candidates, moment, photo_candidate, select, shots, spare, window_score
+from .select_moments import Pick, candidates, moment, photo_candidate, select, shots, spare, window_score
 
 TDUR = {"cut": 0.0, "fade": .55, "dip": .9, "flash": .4, "whip": .4, "whip_up": .4, "zoom": .45, "slide": .45, "leak": .8}
 LINGER_S = 3.9
@@ -260,8 +261,8 @@ def _who(rgb: np.ndarray, people) -> tuple[list, list]:
     return faces, bodies
 
 
-def mark_spot(cut: Cut, seen: list, iw: int, ih: int, w: int, h: int, mode: str) -> list[float]:
-    """Where the closing logo leaves the people in the shot visible. seen: [(t, rgb)] over the cut."""
+def _on_screen(cut: Cut, seen: list, iw: int, ih: int, w: int, h: int, mode: str) -> list[tuple]:
+    """People as boxes (x0, y0, x1, y1) in the finished frame, 0..1. seen: [(t, (faces, bodies))]."""
     boxes = []
     for t, (faces, bodies) in seen:
         for x, y, bw, bh in faces + bodies:
@@ -275,7 +276,21 @@ def mark_spot(cut: Cut, seen: list, iw: int, ih: int, w: int, h: int, mode: str)
             x0, x1, y0, y1 = max(x0 / w, 0), min(x1 / w, 1), max(y0 / h, 0), min(y1 / h, 1)
             if x1 > x0 and y1 > y0:
                 boxes.append((x0, y0, x1, y1))
-    return logo.place(w, h, boxes) if boxes else []
+    return boxes
+
+
+def title_height(p: Project, boxes: list, w: int, h: int) -> float:
+    """Where the title leaves the people in the opening shot visible: the middle, or the nearest height that does."""
+    font = LETTERING[p.lettering] or STYLES[p.style]["font"]
+    block = words(p.title or "Title", p.subtitle, font, w, h, False, p.lettering == "glass")
+    if not boxes or block is None:
+        return .5
+    _, a, x, _ = block
+    x0, x1, tall = x / w, (x + a.shape[1]) / w, a.shape[0] / h / 2
+    def cost(y):
+        hit = sum(max(min(r, x1) - max(l, x0), 0) * max(min(b, y + tall) - max(t, y - tall), 0) / max((r - l) * (b - t), 1e-6) for l, t, r, b in boxes)
+        return 4 * hit / len(boxes) + abs(y - .5)
+    return float(min((y for y in np.arange(.14, .87, .02) if tall * .8 <= y <= 1 - tall * .8 or abs(y - .5) < .02), key=cost))
 
 
 def sound_level(c: Clip, start: float, span: float) -> float:
@@ -328,7 +343,14 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
         late = [.35, .5, .65, .8, .95]
         big = sample(path, [cut.start + a * span for a in late], 800)
         big = big[:, ::-1, ::-1] if cut.turn == 2 else big
-        cut.mark = mark_spot(cut, [(a * cut.dur, _who(np.ascontiguousarray(f), people)) for a, f in zip(late, big)], dw, dh, w, h, mode)
+        boxes = _on_screen(cut, [(a * cut.dur, _who(np.ascontiguousarray(f), people)) for a, f in zip(late, big)], dw, dh, w, h, mode)
+        cut.mark = logo.place(w, h, boxes) if boxes else []
+    cut.head = .5
+    if people is not None and p.cuts and cut is p.cuts[0]:
+        early = [min(x / max(cut.dur, .1), .95) for x in (.3, 1.2, 2.1, 3.0)]
+        big = sample(path, [cut.start + a * span for a in early], 800)
+        big = big[:, ::-1, ::-1] if cut.turn == 2 else big
+        cut.head = title_height(p, _on_screen(cut, [(a * cut.dur, _who(np.ascontiguousarray(f), people)) for a, f in zip(early, big)], dw, dh, w, h, mode), w, h)
     return cut
 
 
@@ -388,6 +410,19 @@ def _spare(clips: list[Clip], near, span: float, taken: dict, k: int, n: int):
     top = max(x.score for x in pool) or 1
     best = max(pool, key=lambda x: x.score / top - .6 * gap(x) / far)
     return best.clip, best.start, best
+
+
+def _leftover(clips: list[Clip], near: Clip, d: float, taken: dict, rough: bool):
+    """A free window for a slot nothing good fits whole: shorter if need be, from the same clip if it has one.
+    rough: below the quality bar too, when the length matters more."""
+    used = [Pick(c, a, b - a, 0.0, "") for c in clips for a, b in taken.get(c.path.name, [])]
+    for usable in (True, False) if rough else (True,):
+        for share in (1, .5):
+            if d * share >= CONTRACTS["min_cut"] * 1.2:
+                for where in ([near], clips):
+                    if got := spare([c for c in where if c.kind == "video" and c.duration > d * share + .1], d * share, used, 1, usable):
+                        return got[0]
+    return None
 
 
 def _quality(p, key: str) -> float:
@@ -515,7 +550,7 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
         return S.grid(m["vibe"], length) if m["mode"] == "original" else S.analyse_song(Path(m["path"]).expanduser(), m["start"], length)
 
     progress(.05, "Listening to the music")
-    pace, tries = st["pace"], 0
+    pace, tries, wish = st["pace"], 0, length
     while True:                                                    # match the number of cuts to the good footage there is
         mus = grid(length)
         slots = closing(plan_slots(mus, length, pace), length)
@@ -532,12 +567,12 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
         if (fill or not picks) and len(picks) < len(slots):
             want = len(slots) if fill else min(len(slots), 4)
             picks = sorted([*picks, *spare(clips, float(np.median([s["dur"] for s in slots])), picks, want - len(picks))], key=lambda p: (p.clip.created, p.start))
-        if len(picks) >= len(slots) or tries >= 11:
+        if len(picks) >= len(slots) or tries >= 15:
             break
         if tries < 2:
             pace *= 1.35
         else:
-            length = max(length * float(np.clip(have / len(slots), .7, .88)), 4.0)
+            length = max(length * float(np.clip(have / len(slots), .75, .94)), 4.0)
         tries += 1
     if not picks:
         return p
@@ -546,9 +581,12 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
         slots = slots[: len(picks)]
         length -= extra
     p.length = round(sum(s["dur"] for s in slots), 4)
+    p.asked = float(wish) if p.length < .9 * wish else 0.0
+    if p.music["mode"] == "original":
+        p.music["bpm"] = float(mus.bpm)                            # later edits by hand keep this tempo
     picks = order(picks[: len(slots)], slots[-1]["dur"], clips)
 
-    locked = [c for c in (keep.cuts if keep else []) if c.locked]
+    locked = [copy.deepcopy(c) for c in (keep.cuts if keep else []) if c.locked]     # never touch the edit they come from
     by_name = {c.path.name: c for c in clips}
     taken: dict[str, list] = {}
     for c in locked:
@@ -594,13 +632,11 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
                 s, others = float(np.clip(centre - source_span(cut) / 2, 0, max(c.duration - .05 - source_span(cut), 0))), taken[c.path.name]
                 pk = picks[k]
             elif c is None:
-                last = cuts[-1]
-                last.dur += d                                     # nothing spare: let the previous shot run on
-                if last.kind == "video":                          # from a little earlier if its clip would end
-                    have = by_name[last.source].duration - .1
-                    last.speed = min(last.speed, max(last.speed * have / source_span(last), .1))
-                    last.start = round(max(min(last.start, have - source_span(last)), 0), 3)
-                continue
+                found = None if k == 0 else _leftover(clips, picks[k].clip, d, taken, fill)
+                if found is None:
+                    _run_on(cuts[-1], d, by_name, taken)          # nothing left: the previous shot runs on, or the reel is shorter
+                    continue
+                pk, c, s, cut.dur = found, found.clip, found.start, found.dur
             cut.source, cut.score, others = c.path.name, round(float(pk.score), 3), taken.setdefault(c.path.name, [])
         cut.start = round(s, 3)
         others.append((s, s + source_span(cut)))
@@ -617,15 +653,20 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
         want = min([x.id for x in keep.cuts].index(old.id), len(cuts) - 1)
         j = min((i for i in range(len(cuts)) if i not in used), key=lambda i: abs(i - want))
         used.add(j)
-        old.dur = cuts[j].dur
         cuts[j] = old
-    p.cuts = cuts
+    p.cuts = cuts = forwards(cuts)
+    if abs(p.total - p.length) > .02:
+        settle(p)
+        p.length = round(p.total, 4)
     starts = np.concatenate([[0], np.cumsum([c.dur for c in cuts])[:-1]])
     join(p, [min(slots, key=lambda s: abs(s["start"] - t)) for t in starts], rng, by_name)
     progress(.3, "Grading and framing")
     done = [0]
     def one(cut):
+        mine = (cut.roll, cut.sway, cut.turn, cut.volume) if cut.locked and cut.grade else None
         out = finish(cut, by_name.get(cut.source), p, people)      # Vision makes a new request each time, so threads can share it
+        if mine:
+            cut.roll, cut.sway, cut.turn, cut.volume = mine        # a locked cut stays as it was left
         done[0] += 1
         progress(.3 + .7 * done[0] / len(cuts), "Grading and framing")
         return out
@@ -634,6 +675,44 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
     if style == "action" and quick(p, folder) >= .4:
         p.gauge = "speed"
     return p
+
+
+def _run_on(c: Cut, more: float, by_name: dict, taken: dict) -> None:
+    """Hold a cut for `more` seconds longer, if its clip goes on that long and the reel doesn't use that part elsewhere."""
+    if c.dur + more > 6.5:
+        return
+    if c.kind == "video":
+        a, b = c.start + source_span(c) - .01, c.start + source_span(Cut(c.source, c.start, c.dur + more, speed=c.speed, ramp=c.ramp))
+        if b > by_name[c.source].duration - .1 or any(s < b and e > a + .02 for s, e in taken.get(c.source, [])):
+            return
+        taken.setdefault(c.source, []).append((a, b))
+    c.dur += more
+
+
+def forwards(cuts: list[Cut]) -> list[Cut]:
+    """Neighbouring cuts from one clip play in the order they were filmed. The opener, the last shot and locked cuts stay put."""
+    out, i = list(cuts), 1
+    while i < len(out) - 1:
+        j = i
+        while j < len(out) - 1 and out[j].source == out[i].source and out[j].kind == "video" and not out[j].locked:
+            j += 1
+        out[i:j] = sorted(out[i:j], key=lambda c: c.start)
+        i = max(j, i + 1)
+    return out
+
+
+def settle(p: Project) -> None:
+    """Put the joins back on the beat after the reel's length changed, by shortening cuts a touch. Locked cuts keep their length."""
+    from .engine import music_for
+    mus = music_for(p, synth=False)
+    if mus is None:
+        return
+    beats, t = np.array(mus.beats), 0.0
+    for c in p.cuts[:-1]:
+        if not c.locked:
+            ok = beats[(beats > t + CONTRACTS["min_cut"] * .6) & (beats <= t + c.dur + .04)]
+            c.dur = float(ok[-1]) - t if len(ok) else c.dur
+        t += c.dur
 
 
 def quick(p: Project, folder: Path, kmh: float = 20) -> float:
@@ -655,6 +734,9 @@ def join(p: Project, slots: list[dict], rng, by_name: dict) -> None:
     for i, (c, slot) in enumerate(zip(cuts, slots)):
         if i == 0:
             continue
+        if c.locked and c.transition != "cut":                     # joined by hand
+            busy = c.transition not in ("cut", "fade")
+            continue
         prev = cuts[i - 1]
         big = slot["first"]
         kind = st["big"][int(rng.integers(len(st["big"])))] if big else st["small"][int(rng.integers(len(st["small"])))]
@@ -673,7 +755,7 @@ def join(p: Project, slots: list[dict], rng, by_name: dict) -> None:
 def _ramp(c: Cut, kind: str, by_name: dict, cuts: list[Cut] = ()) -> None:
     """Add a speed ramp if the clip has usable footage for it; otherwise leave the cut alone."""
     clip = by_name.get(c.source)
-    if c.kind != "video" or clip is None or c.ramp != "none" or c.dur < 1.3 or c.speed < .95:
+    if c.kind != "video" or c.locked or clip is None or c.ramp != "none" or c.dur < 1.3 or c.speed < .95:
         return
     span0 = source_span(c)
     c.ramp = kind
@@ -691,23 +773,27 @@ def _ramp(c: Cut, kind: str, by_name: dict, cuts: list[Cut] = ()) -> None:
 
 
 def moments(clips: list[Clip], L: float = 2.5) -> list[dict]:
-    """Every usable moment, best first within time order: the pool the editor offers for swaps."""
-    out = []
+    """Every usable moment, in time order: the pool the editor offers for swaps. A clip with none still offers its best, marked weak."""
+    out, weak = [], set()
     for c in clips:
         if c.kind == "video":
-            out += [(p, p.start) for p in candidates(c, L)]
+            found = candidates(c, L)
+            if not found:
+                found = spare([c], L, [], 1)
+                weak |= {id(p) for p in found}
+            out += [(p, p.start) for p in found]
         elif c.kind == "photo":
             p = photo_candidate(c, L)
             out += [(p, 0.0)] if p else []
     out.sort(key=lambda x: (x[0].clip.created + timedelta(seconds=x[1]), x[0].clip.path.name))
     return [{"source": p.clip.path.name, "start": round(float(s), 2), "dur": round(float(min(L, p.clip.duration or L)), 2), "kind": p.clip.kind,
-             "score": round(float(p.score), 3), "why": p.reasons, "length": round(p.clip.duration, 2)} for p, s in out]
+             "score": round(float(p.score), 3), "why": p.reasons, "length": round(p.clip.duration, 2), "weak": id(p) in weak} for p, s in out]
 
 
 def snap(p: Project, changed: set[str] | None = None) -> None:
-    """Move cut points to the nearest beat after an edit. The reel keeps its total length.
+    """Move cut points to the nearest beat after an edit.
 
-    changed: ids of the cuts that were touched. The others only follow the beat as it shifts a little under them;
+    Without `changed` the reel keeps its total length and the last cut takes up the slack. changed: ids of the cuts that were touched. The others only follow the beat as it shifts a little under them;
     one that was deliberately placed off the beat stays there."""
     if p.music["mode"] == "none" or len(p.cuts) < 2:
         return
@@ -726,4 +812,5 @@ def snap(p: Project, changed: set[str] | None = None) -> None:
         if abs(b - want) > (.6 if changed is None or c.id in changed else .15):
             b = want
         c.dur, t = b - t, b
-    p.cuts[-1].dur = max(total - t, .5)
+    if changed is None:
+        p.cuts[-1].dur = max(total - t, .5)

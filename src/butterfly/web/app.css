@@ -72,7 +72,7 @@ input[type=range]{accent-color:var(--acc);width:100%}
 .mom{position:relative;padding:0;overflow:hidden;border-radius:8px;aspect-ratio:16/9;background:var(--bg)}
 .mom img,.mom video{width:100%;height:100%;object-fit:cover;display:block;position:absolute;inset:0}
 .mom .tag{position:absolute;left:5px;bottom:5px;font-size:11px;background:#000a;border-radius:5px;padding:1px 6px;z-index:2}
-.mom.used{outline:2px solid var(--ok);outline-offset:-2px}
+.mom.used::after{content:"";position:absolute;inset:0;border:2px solid var(--ok);border-radius:8px;z-index:2;pointer-events:none}
 .mom .star{position:absolute;right:5px;bottom:5px;font-size:11px;background:#000a;border-radius:5px;padding:1px 6px;color:var(--acc2);z-index:2}
 .row button{white-space:nowrap}
 .btns{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
@@ -133,7 +133,7 @@ button .ic+*{margin-left:0}.btns button,#folderBtn{display:inline-flex;align-ite
 #reveal{position:absolute;inset:0;z-index:5;display:grid;place-content:center;justify-items:center;gap:6px;background:#0c0e10d9;border-radius:6px;transition:opacity .6s;text-align:center}
 #reveal.gone{opacity:0}#reveal svg{width:126px;height:122px;color:#fff;animation:arrive 1.1s cubic-bezier(.2,.9,.3,1.1)}#reveal b{font-size:30px;letter-spacing:-.01em}#reveal span{color:#c6ccd0}
 @keyframes arrive{from{transform:scale(.5);opacity:0}}
-.zoom{display:flex;width:96px}
+.zoom{display:flex;align-items:center;gap:8px;width:150px;margin-left:10px}
 /* ---- panel */
 .card.pic{padding:0;overflow:hidden;position:relative;min-height:92px;display:flex;flex-direction:column;justify-content:flex-end;isolation:isolate}
 .card.pic i{position:absolute;inset:0;background:var(--bg3) center/cover;z-index:-2;transition:transform .4s}.card.pic:hover i{transform:scale(1.05)}
@@ -169,3 +169,4 @@ dialog{width:min(520px,94vw);padding:24px}dialog h3{font-size:13px;margin:18px 0
 .bar.wait i{width:30%!important;animation:sweep 1.3s ease-in-out infinite}@keyframes sweep{from{transform:translateX(-110%)}to{transform:translateX(340%)}}
 .reelbox{position:relative;min-width:0}.reelbox .reel{width:100%}.reelbox .off{position:absolute;right:7px;top:7px;z-index:2;background:#000a;color:#fff;opacity:0;border-radius:50%;width:28px;height:28px;padding:0}.reelbox:hover .off,.reelbox .off:focus-visible{opacity:1}
 dialog{overflow-wrap:anywhere}dialog .btns button{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.cut .h.in{right:auto;left:0}dialog .btns button[aria-pressed=true]{border-color:var(--acc);background:#2a1f18}

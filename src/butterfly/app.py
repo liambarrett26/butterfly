@@ -102,7 +102,6 @@ class Studio:
         self.files: list[str] = []                       # what is being analysed, and which of it is done
         self.done: list[str] = []
         self.skipped: list[str] = []                     # files that could not be read
-        self.short = 0.0                                 # the length asked for, when there wasn't enough good footage
         self.finished = 0                                # exports completed so far
         self.trip: dict = {}                             # distance, top speed and heights, once measured
         self.stills: list[str] = []
@@ -175,7 +174,7 @@ class Studio:
         with self.lock:
             self.folder, self.clips, self.moments, self.project, self.draft_rev, self.exported = path, [], [], None, -1, ""
             self.files, self.done, self.trip = [f.name for f in [*files, *photos]], [], {}
-            self.skipped, self.short, self.make_opts = [], 0.0, {}
+            self.skipped, self.make_opts = [], {}
         self._load_models()
         scorer, tag, tagger, people = self.models
         clips = analyse_folder(path, files, scorer, tag, False, True, photos, tagger, people, progress=self.tell, seen=self.done.append, skipped=self.skipped)
@@ -230,7 +229,7 @@ class Studio:
         music = dict(o.pop("music", {}) or {})
         same = before is not None and o.get("style") == before.style
         if before:                                       # the song, its level, or silence were chosen: only the vibe follows the style
-            music = {k: v for k, v in before.music.items() if k not in ("seed",) and (same or before.music["mode"] == "file" or k != "vibe")}
+            music = {k: v for k, v in before.music.items() if k not in ("seed", "bpm") and (same or before.music["mode"] == "file" or k != "vibe")}
         allowed = {k: o[k] for k in ("length", "style", "aspect", "photos", "title", "seed") if o.get(k) is not None}
         allowed["fill"] = bool(o.pop("fill", False))
         self.make_opts = {k: v for k, v in allowed.items() if k not in ("title", "fill")}
@@ -248,8 +247,6 @@ class Studio:
                 if same or before.gauge != "off":
                     p.gauge = before.gauge
                 self.keep_version(before)
-            asked = float(allowed.get("length") or 30)
-            self.short = asked if p.total < asked * .9 else 0.0
             self.project, self.rev = p, self.rev + 1
             p.save(self.folder / C.OUTPUT_DIR / "project.json")
         self.put("draft")
@@ -326,6 +323,12 @@ class Studio:
                     self.stale[c.id] = True
                 elif o is None or abs(o.start - c.start) > .3 or o.fit != c.fit or p.aspect != self.project.aspect or abs(o.dur - c.dur) > .3:
                     self.stale.setdefault(c.id, False)
+            was_cuts = self.project.cuts
+            if was_cuts and abs(p.total - self.project.total) > .01:
+                p.asked = 0.0                            # the length is now whatever was made by hand
+            for a, b in ((p.cuts[:1], was_cuts[:1]), (p.cuts[-1:], was_cuts[-1:])):    # title and logo look for room in the first and last cut
+                if a and [c.id for c in a] != [c.id for c in b]:
+                    self.stale.setdefault(a[0].id, False)
             self.project, self.rev = p, self.rev + 1
             self.make_opts = {}                          # the edit itself now says which format and style
             p.save(self.folder / C.OUTPUT_DIR / "project.json")
@@ -500,7 +503,7 @@ class Studio:
         with self.lock:
             p = self.project
             d = {"folder": str(self.folder) if self.folder else "", "job": self.job, "queued": [q[0] for q in self.queue], "error": self.error,
-                 "rev": self.rev, "draft": self.draft_rev, "exported": self.exported, "exports": self.exports, "trip": self.trip, "skipped": self.skipped, "short": self.short, "finished": self.finished, "moments": len(self.moments),
+                 "rev": self.rev, "draft": self.draft_rev, "exported": self.exported, "exports": self.exports, "trip": self.trip, "skipped": self.skipped, "short": p.asked if p else 0, "finished": self.finished, "moments": len(self.moments),
                  "project": p.to_dict() if p else None}
         if not p:
             d["files"], d["done"] = self.files, list(self.done)
