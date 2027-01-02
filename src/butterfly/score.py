@@ -34,6 +34,23 @@ def _folder_norm(clips: list[Clip], key: str, steady: bool = False) -> dict:
     return {id(c): np.clip((c.feats[key] - p50) / (p95 - p50 + 1e-9), 0, 3) for c in have}
 
 
+def _own_norm(x: np.ndarray) -> np.ndarray:
+    """One clip's values against itself: its median -> 0, its p95 -> 1, capped at 3."""
+    lo, hi = np.percentile(x, [50, 95])
+    return np.clip((x - lo) / (hi - lo + 1e-9), 0, 3)
+
+
+def _unusual(c: Clip, n: int) -> np.ndarray:
+    """How little each moment looks like the rest of its clip: in a long take, what people keep is where something changes."""
+    if c.emb is None or len(c.emb) < 8:
+        return np.zeros(n)
+    e = c.emb.astype(np.float32)
+    e /= np.linalg.norm(e, axis=1, keepdims=True) + 1e-9
+    usual = e.mean(0)
+    far = 1 - e @ (usual / (np.linalg.norm(usual) + 1e-9))
+    return _own_norm(np.interp(np.arange(n) * C.DT, c.emb_t, far))
+
+
 def _bumps(n: int, centres: list[float], sigma: float) -> np.ndarray:
     t = np.arange(n) * C.DT
     out = np.zeros(n)
@@ -55,6 +72,18 @@ def _standard(clips: list[Clip]) -> float:
     b = [c.feats["beauty"][c.feats["underwater"] < .5] if "underwater" in c.feats else c.feats["beauty"] for c in clips if "beauty" in c.feats]
     b = np.concatenate(b or [np.zeros(0)])
     return float(np.clip(np.median(b) - G["ugly_usual"], -G["ugly_shift"], 0)) if len(b) else 0.0
+
+
+def _bad_gate(bad: np.ndarray) -> np.ndarray:
+    """CLIP's "unusable" verdict as a gate. Where it condemns most of a clip it is usually wrong about the kind of place
+    or the age of the camera, so there it only counts against a moment in full when that is worse than the clip's usual."""
+    usual = float(np.median(bad))
+    full = 1 - (1 - G["clip_bad_floor"]) * _ramp(bad, G["clip_bad_start"], G["clip_bad_full"])
+    if usual <= G["clip_bad_start"]:
+        return full
+    mild = 1 - (1 - G["clip_bad_usual"]) * _ramp(bad, G["clip_bad_start"], G["clip_bad_full"])
+    worse = _ramp(bad - usual, .1, .3)
+    return mild * (1 - worse) + full * worse
 
 
 def _looks_gates(f: dict, n: int, shift: float = 0.0) -> dict:
@@ -175,9 +204,8 @@ def _compute_videos(clips: list[Clip], W: dict) -> None:
             gates["covered"] = 1 - G["covered_penalty"] * _ramp(f["covered"][:n] - np.median(f["covered"][:n]), G["covered_lo"], G["covered_hi"])
         if "clip_bad" in f:
             under = _ramp(f["underwater"][:n], .3, .7) if "underwater" in f else 0.0
-            bad = np.maximum(_ramp(f["clip_bad"][:n], G["clip_bad_start"], G["clip_bad_full"]),
-                             under * _ramp(f["clip_bad"][:n], G["empty_start"], G["empty_full"]))
-            gates["clip_bad"] = 1 - (1 - G["clip_bad_floor"]) * bad
+            empty = under * _ramp(f["clip_bad"][:n], G["empty_start"], G["empty_full"])
+            gates["clip_bad"] = (1 - (1 - G["clip_bad_floor"]) * empty) * _bad_gate(f["clip_bad"][:n])
         gates.update(_looks_gates(f, n, standard))
         if "grav_x" in f:
             a = np.abs(np.degrees(np.arctan2(f["grav_x"][:n], f["grav_y"][:n])))
@@ -198,6 +226,8 @@ def _compute_videos(clips: list[Clip], W: dict) -> None:
         parts = _weigh(c, {
             "semantic": get("semantic"),
             "eventful": get("eventful"),
+            "unusual": _unusual(c, n),
+            "lively": _own_norm(f["change"][:n]) * (1 - np.clip(shaky, 0, 1)) if "change" in f else z,
             "aesthetic": _beauty(f, n, get("aesthetic")),
             "colour": get("colour"),
             # motion only counts when it's smooth, intentional motion

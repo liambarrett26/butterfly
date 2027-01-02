@@ -51,7 +51,7 @@ function toast(msg, good = false, extra) {
 const attempt = f => async (...a) => { try { await f(...a); } catch (e) { toast(e.message); } };
 
 // ------------------------------------------------------------------ the edit
-const WORDS = {semantic: "a good moment", aesthetic: "a beautiful frame", colour: "strong colour", action: "smooth action", subject: "movement", audio: "a loud moment", laughter: "laughter", cheering: "cheering", splash: "a splash", speech: "voices", faces: "faces", people: "people", water: "going into the water"};
+const WORDS = {semantic: "a good moment", eventful: "something happening", unusual: "something different", lively: "a lively picture", aesthetic: "a beautiful frame", colour: "strong colour", action: "smooth action", subject: "movement", audio: "a loud moment", laughter: "laughter", cheering: "cheering", splash: "a splash", speech: "voices", faces: "faces", people: "people", water: "going into the water"};
 const reasons = why => [...new Set((why || "").split(", ").map(x => WORDS[x.split(" ")[0]]).filter(Boolean))].slice(0, 3).join(", ");
 const total = () => P ? P.cuts.reduce((s, c) => s + c.dur, 0) : 0;
 const startOf = i => P.cuts.slice(0, i).reduce((s, c) => s + c.dur, 0);

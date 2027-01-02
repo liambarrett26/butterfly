@@ -122,9 +122,11 @@ DRIFT_PENALTY = 0.8      # last thirds): a pan off the subject, a dunk, somethin
 
 # ---------------------------------------------------------------- interest weights
 INTEREST_WEIGHTS = {
-    "semantic": 1.0,     # CLIP similarity to POSITIVE_PROMPTS
+    "semantic": 0.3,     # CLIP similarity to POSITIVE_PROMPTS (says what kind of place it is; hardly says which moment people keep)
     "eventful": 0.6,     # closer to EVENTFUL_PROMPTS than to DULL_PROMPTS (chosen on labelled web clips: dull picks 24% -> 19-21%)
-    "aesthetic": 0.6,    # CLIP beautiful-vs-boring
+    "unusual": 1.0,      # unlike the rest of its clip: where something happens in a long take
+    "lively": 0.5,       # the picture changes more than usual for the clip (never shake)
+    "aesthetic": 1.0,    # CLIP beautiful-vs-boring
     "action": 0.8,       # smooth speed + turns (never shake)
     "audio": 0.4,        # loudness peaks above rolling baseline
     "colour": 0.2,       # colourfulness
@@ -177,6 +179,7 @@ GATES = {
     "clip_bad_start": 0.45,   # CLIP negative-prompt prob where penalty starts...
     "clip_bad_full": 0.85,    # ...and where it hits the floor below
     "clip_bad_floor": 0.2,
+    "clip_bad_usual": 0.55,   # the most it takes off when the whole clip looks like that to CLIP
     "empty_start": 0.28,      # the same underwater, where it mostly means empty water, which is never worth a cut
     "empty_full": 0.45,
     "ugly_lo": -0.2,          # Apple's picture-quality score (-1..1): at or below this a shot is unusable above water…
