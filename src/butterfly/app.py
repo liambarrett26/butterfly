@@ -103,6 +103,7 @@ class Studio:
         self.done: list[str] = []
         self.skipped: list[str] = []                     # files that could not be read
         self.finished = 0                                # exports completed so far
+        self.inside: list[str] = []                      # folders with videos, inside one that has none
         self.trip: dict = {}                             # distance, top speed and heights, once measured
         self.stills: list[str] = []
         self.samples = Path(tempfile.mkdtemp(prefix="butterfly_samples_"))
@@ -166,12 +167,17 @@ class Studio:
         from .photos import find_photos
         from .ranker import load_weights
         path = Path(folder).expanduser().resolve()
+        self.inside = []
         if not path.is_dir():
             raise ValueError(f"{path} isn't a folder")
         files, photos = find_videos(path), find_photos(path)
         if not files and not photos:
-            raise ValueError(f"No videos or photos in “{path.name}”. Butterfly looks in the folder itself, not in folders inside it.")
+            with self.lock:
+                self.inside = [str(d) for d in sorted(path.iterdir()) if d.is_dir() and not d.name.startswith(".") and d.name != PHOTOS and find_videos(d)][:8]
+            raise ValueError(f"No videos or photos in “{path.name}” itself." + (" Choose one of the folders inside it." if self.inside else ""))
         with self.lock:
+            if self.cancel.is_set():                     # left again before it began
+                raise Cancelled
             self.folder, self.clips, self.moments, self.project, self.draft_rev, self.exported = path, [], [], None, -1, ""
             self.files, self.done, self.trip = [f.name for f in [*files, *photos]], [], {}
             self.skipped, self.make_opts = [], {}
@@ -503,7 +509,7 @@ class Studio:
         with self.lock:
             p = self.project
             d = {"folder": str(self.folder) if self.folder else "", "job": self.job, "queued": [q[0] for q in self.queue], "error": self.error,
-                 "rev": self.rev, "draft": self.draft_rev, "exported": self.exported, "exports": self.exports, "trip": self.trip, "skipped": self.skipped, "short": p.asked if p else 0, "finished": self.finished, "moments": len(self.moments),
+                 "rev": self.rev, "draft": self.draft_rev, "exported": self.exported, "exports": self.exports, "trip": self.trip, "skipped": self.skipped, "inside": self.inside, "short": p.asked if p else 0, "finished": self.finished, "moments": len(self.moments),
                  "project": p.to_dict() if p else None}
         if not p:
             d["files"], d["done"] = self.files, list(self.done)
@@ -817,6 +823,27 @@ def serve(studio: Studio, port: int = 0) -> tuple[ThreadingHTTPServer, str]:
     return srv, f"http://127.0.0.1:{srv.server_address[1]}/?k={key}"
 
 
+def app_icon(size: int = 1024):
+    """The LB butterfly on a rounded dark tile, as macOS draws its icons."""
+    from PIL import Image, ImageDraw
+    from . import logo
+    k, pad = 2, .098                                     # drawn at twice the size; the margin Apple's icons have
+    n = size * k
+    im = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    a, b = int(pad * n), int((1 - pad) * n)
+    d.rounded_rectangle((a, a, b, b), radius=int(.185 * n), fill=(27, 30, 34, 255))
+    lines, _ = logo.strokes(2.05 / logo.SECONDS)               # wings open, before they start to beat
+    scale = .44 * n
+    for pts, thick in lines:
+        w = logo.STROKE * thick * scale
+        xy = [(n / 2 + x * scale, n * .535 + y * scale) for x, y in np.asarray(pts)]
+        d.line(xy, fill=(255, 138, 61, 255), width=int(w), joint="curve")
+        for x, y in xy:
+            d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=(255, 138, 61, 255))
+    return im.resize((size, size), Image.Resampling.LANCZOS)
+
+
 def install_launcher() -> Path:
     """A double-clickable Butterfly.app in ~/Applications that runs this installation."""
     if platform.system() != "Darwin":
@@ -830,9 +857,12 @@ def install_launcher() -> Path:
     run = mac / "Butterfly"
     run.write_text(f"#!/bin/sh\nexport PATH={shlex.quote(path)}\nexec {shlex.quote(sys.executable)} -m butterfly.app --quit-when-closed\n")
     run.chmod(0o755)
+    art = app / "Contents" / "Resources"
+    art.mkdir(exist_ok=True)
+    app_icon().save(art / "Butterfly.icns")
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
         "CFBundleName": "Butterfly", "CFBundleExecutable": "Butterfly", "CFBundleIdentifier": "local.butterfly.app",
-        "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.0"}))
+        "CFBundlePackageType": "APPL", "CFBundleIconFile": "Butterfly", "LSUIElement": True, "CFBundleShortVersionString": "1.0"}))
     return app
 
 

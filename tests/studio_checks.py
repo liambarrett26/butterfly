@@ -509,6 +509,12 @@ def rough_checks(source: Path, tmp: Path) -> dict:
     s = settle(lambda s: s["project"] and s["draft"] == s["rev"])
     damaged = s["skipped"] == ["GX019999.MP4"] and bool(s["project"]) and not s["error"]
     (folder / "GX019999.MP4").unlink()
+    card = tmp / "card"
+    (card / "100GOPRO").mkdir(parents=True)
+    shutil.copy(folder / "GX010063.MP4", card / "100GOPRO")
+    ask("/api/open", {"folder": str(card)})
+    s = settle(lambda s: False, 15)
+    inner = s["inside"] == [str(card.resolve() / "100GOPRO")] and "inside" in s["error"]
     ask("/api/open", {"folder": str(folder)})
     ask("/api/close", {})
     s = settle(lambda s: not s["folder"])
@@ -519,6 +525,7 @@ def rough_checks(source: Path, tmp: Path) -> dict:
         "app: an old window can't overwrite a newer edit, a wrong song is refused": late == 409 and song[0] == 400 and b"as a song" in song[1],
         "app: a missing clip is marked, and the rest can still be edited": missing or str((s["missing"], still_ok, s2["error"], s3["error"])),
         "app: a damaged file is left out and named": damaged,
+        "app: points to the folders inside one that has no videos itself": inner,
         "app: a folder can be left while it is being watched": left,
     }
 
