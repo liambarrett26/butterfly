@@ -29,7 +29,7 @@ from .engine import camera, info_of, light, matrix, placement, source_span, sour
 from .looks import correct, measure
 from .project import STYLES, Cut, Project
 from .score import why
-from .select_moments import candidates, moment, photo_candidate, select, shots, window_score
+from .select_moments import candidates, moment, photo_candidate, select, shots, spare, window_score
 
 TDUR = {"cut": 0.0, "fade": .55, "dip": .9, "flash": .4, "whip": .4, "whip_up": .4, "zoom": .45, "slide": .45, "leak": .8}
 LINGER_S = 3.9
@@ -469,8 +469,8 @@ def name_for(folder: Path, clips: list[Clip]) -> tuple[str, str]:
         span = f"{a.day}–{b.day} {a:%B %Y}"
     elif a.year == b.year:
         span = f"{a:%B} – {b:%B %Y}"
-    else:
-        span = f"{a:%Y} – {b:%Y}"
+    else:                                                          # years apart: a camera clock was wrong, or it isn't one trip
+        span = f"{a:%Y} – {b:%Y}" if b.year - a.year == 1 and (b - a).days < 120 else ""
     name = re.sub(r"[_\-]+", " ", folder.name).strip()
     if GENERIC.match(name) or not re.search(r"[^\W\d_]{3}", name):
         return f"{a:%B %Y}", span if a.date() != b.date() else f"{a:%A} {a.day} {a:%B}"
@@ -494,8 +494,9 @@ def auto_style(clips: list[Clip]) -> str:
 
 def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = "auto", aspect: str = "16:9", music: dict | None = None,
          photos: str = "auto", title: str | None = None, diversity: float = C.DIVERSITY, slowmo: bool = True, keep: Project | None = None,
-         people=None, seed: int = 0, progress=None) -> Project:
-    """Scored clips -> a finished edit. keep: an earlier edit whose locked cuts must stay."""
+         people=None, seed: int = 0, progress=None, fill: bool = False) -> Project:
+    """Scored clips -> a finished edit. keep: an earlier edit whose locked cuts must stay. fill: reach the length even
+    if that takes weaker shots; otherwise the reel gets shorter when the good footage runs out."""
     progress = progress or (lambda share, msg: None)
     style = auto_style(clips) if style == "auto" else style
     st = STYLES[style]
@@ -519,12 +520,24 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
         mus = grid(length)
         slots = closing(plan_slots(mus, length, pace), length)
         picks = select(clips, [s["dur"] for s in slots], diversity, photos, False)
-        if len(picks) >= len(slots) or tries >= 7:
+        if not picks and photos == "auto" and not any(c.kind == "video" for c in clips):
+            photos = "only"                                        # a folder of photos makes a photo reel
+            continue
+        have = len(picks)
+        if 2 <= tries and len(picks) < len(slots):                 # more of the same good scenes before a shorter reel
+            more = spare(clips, float(np.median([s["dur"] for s in slots])), picks, len(slots) - len(picks), True)
+            have += len(more)
+            if have >= len(slots):
+                picks = sorted([*picks, *more], key=lambda p: (p.clip.created, p.start))
+        if (fill or not picks) and len(picks) < len(slots):
+            want = len(slots) if fill else min(len(slots), 4)
+            picks = sorted([*picks, *spare(clips, float(np.median([s["dur"] for s in slots])), picks, want - len(picks))], key=lambda p: (p.clip.created, p.start))
+        if len(picks) >= len(slots) or tries >= 11:
             break
         if tries < 2:
             pace *= 1.35
         else:
-            length = max(length * max(len(picks), 1) / len(slots), 4.0)
+            length = max(length * float(np.clip(have / len(slots), .7, .88)), 4.0)
         tries += 1
     if not picks:
         return p
@@ -691,8 +704,11 @@ def moments(clips: list[Clip], L: float = 2.5) -> list[dict]:
              "score": round(float(p.score), 3), "why": p.reasons, "length": round(p.clip.duration, 2)} for p, s in out]
 
 
-def snap(p: Project) -> None:
-    """Move cut points to the nearest beat after an edit. The reel keeps its total length."""
+def snap(p: Project, changed: set[str] | None = None) -> None:
+    """Move cut points to the nearest beat after an edit. The reel keeps its total length.
+
+    changed: ids of the cuts that were touched. The others only follow the beat as it shifts a little under them;
+    one that was deliberately placed off the beat stays there."""
     if p.music["mode"] == "none" or len(p.cuts) < 2:
         return
     from .engine import music_for
@@ -704,7 +720,10 @@ def snap(p: Project) -> None:
         left -= 1
         ok = beats[(beats >= t + CONTRACTS["min_cut"] * .6) & (beats <= total - .5 * (left + 1))]
         b = float(ok[np.argmin(np.abs(ok - e))]) if len(ok) else float(e)
-        if abs(b - e) > .6:
-            b = float(e)
+        want = t + c.dur if changed is not None else float(e)
+        if changed is not None and len(ok):
+            b = float(ok[np.argmin(np.abs(ok - want))])
+        if abs(b - want) > (.6 if changed is None or c.id in changed else .15):
+            b = want
         c.dur, t = b - t, b
-    p.cuts[-1].dur = total - t
+    p.cuts[-1].dur = max(total - t, .5)

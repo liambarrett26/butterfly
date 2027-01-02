@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -56,7 +57,7 @@ def load_scorer(no_vision: bool, no_clip: bool, model: str, pretrained: str):
 
 
 def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: bool, vision: bool,
-                   photos: list[Path] = (), tagger=None, people=None, progress=None, seen=None) -> list:
+                   photos: list[Path] = (), tagger=None, people=None, progress=None, seen=None, skipped=None) -> list:
     """Analyse (or load cached) videos and photos, printing one line per video;
     -> videos ≥ 1 s and photos, in shooting order. Photos need vision, so --no-vision skips them."""
     live = live_photo_motion(files, photos) if vision else set()
@@ -72,6 +73,7 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
         return analyse_clip(f, scorer, folder / C.OUTPUT_DIR / "cache", tag, refresh, vision=vision, tagger=tagger, people=people), time.time() - t0
 
     # side by side: while one clip is on the GPU, others decode. The longest first, so none is left running alone at the end
+    bad: list[tuple[Path, Exception]] = []
     with ThreadPoolExecutor(C.ANALYSE_TOGETHER) as ex:
         jobs = {ex.submit(watch, f): f for f in sorted(files, key=lambda f: -f.stat().st_size)}
         try:
@@ -79,8 +81,13 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
             tell(0, f"Watching {left[0].name}" if left else "")
             for i, job in enumerate(as_completed(jobs), 1):
                 f = jobs[job]
-                c, took = job.result()
                 left.remove(f)
+                try:
+                    c, took = job.result()
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:      # damaged, or still being copied
+                    bad.append((f, e))
+                    print(f"  [{i}/{len(files)}] {f.name} can't be read, so it's left out")
+                    continue
                 if seen:
                     seen(f.name)
                 tell(i / max(total, 1), f"Watching {left[0].name}" if left else "")
@@ -93,7 +100,7 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
         except BaseException:
             ex.shutdown(wait=False, cancel_futures=True)
             raise
-    stills, skipped = [], []
+    stills, unread = [], []
     for i, f in enumerate(photos if vision else []):
         tell((len(files) + .2 * i) / max(total, 1), f"Looking at {f.name}")
         try:
@@ -101,11 +108,14 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
                 seen(f.name)
             stills.append(analyse_photo(f, scorer, folder / C.OUTPUT_DIR / "cache", tag, refresh, people))
         except Exception as e:  # unreadable file, or HEIC without the photos extra
-            skipped.append(f"{f.name} ({e})")
+            unread.append(f"{f.name} ({e})")
+            bad.append((f, e))
     if stills:
         assign_times(stills)
         print(f"  {len(stills)} photo(s)")
-    for s in skipped[:5]:
+    if skipped is not None:
+        skipped += [f.name for f, _ in bad]
+    for s in unread[:5]:
         print(f"  skipped photo {s}")
     clips += stills
     clips.sort(key=lambda c: (c.created, c.path.name))

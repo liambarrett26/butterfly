@@ -12,6 +12,7 @@ import math
 import os
 import platform
 import queue
+import re
 import subprocess
 import tempfile
 import threading
@@ -462,10 +463,39 @@ def _has_glyphs(text: str) -> bool:
     return all(ord(ch) < 0x250 or ch in "–—‘’“”…·•" for ch in text)
 
 
+def plain(text: str) -> str:
+    """Text without emoji: the title fonts have none, and an empty box is worse than nothing."""
+    keep = "".join(c for c in text if ord(c) < 0x1F000 and not 0x2600 <= ord(c) < 0x27C0 and not 0xFE00 <= ord(c) < 0xFE10 and ord(c) not in (0x200D, 0x20E3, 0x2B50, 0x2B55))
+    return "\n".join(re.sub(r" {2,}", " ", x).strip() for x in keep.split("\n"))
+
+
+def shade(img: np.ndarray, block, k: float) -> np.ndarray:
+    """Darken a soft band behind a title, only as much as the picture is bright there. k: 0..1."""
+    import cv2
+    _, a, x, y = block
+    h, w = img.shape[:2]
+    bright = float(img[y:y + a.shape[0]:4, x:x + a.shape[1]:4].mean()) / 255
+    deep = .36 * float(np.clip((bright - .30) / .35, 0, 1)) * k
+    if deep < .01:
+        return img
+    m = _band(w, h, y + a.shape[0] // 2, max(a.shape[0] * 1.1, h * .3))
+    return cv2.multiply(img, cv2.merge([(255 - m * deep).astype(np.uint8)] * 3), scale=1 / 255)
+
+
+@lru_cache(maxsize=8)
+def _band(w: int, h: int, cy: int, r: float) -> np.ndarray:
+    """A soft horizontal band, 0..255, across the whole picture, so that it reads as light and not as a box."""
+    m = 255 * np.exp(-.5 * ((np.arange(h) - cy) / (r * .62)) ** 2)
+    return np.repeat(m.astype(np.float32)[:, None], w, 1)
+
+
 @lru_cache(maxsize=64)
 def words(text: str, sub: str, font: str, w: int, h: int, small: bool, heavy: bool = False) -> tuple[np.ndarray, np.ndarray, int, int] | None:
     """Rendered text -> (BGR block, alpha 0..1 block, x, y). Big and centred, or a small caption."""
     from PIL import Image, ImageDraw, ImageFilter
+    if not text and not sub:
+        return None
+    text, sub = plain(text), plain(sub)
     if not text and not sub:
         return None
     short = min(w, h)
@@ -550,7 +580,7 @@ def draw_glass(img: np.ndarray, block, t: float, dur: float) -> np.ndarray:
     if len(gaps) and rows[-1] - rows[gaps[-1] + 1] < .5 * (rows[gaps[0]] - rows[0]):
         cut = int(rows[gaps[-1]] + rows[gaps[-1] + 1]) // 2
     y = min(y + int((1 - float(ease(min(t / .7, 1)))) * img.shape[0] * .022), img.shape[0] - h)
-    out = cv2.convertScaleAbs(img, alpha=1 - .14 * k)
+    out = cv2.convertScaleAbs(shade(img, block, k), alpha=1 - .10 * k)
     roi = out[y:y + cut, x:x + w].astype(np.float32)
     big = cv2.resize(shape[:cut], None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
     roi = logo.glass(roi, big, thick, k, 2).astype(np.float32)
@@ -563,8 +593,8 @@ def draw_glass(img: np.ndarray, block, t: float, dur: float) -> np.ndarray:
     return out
 
 
-def draw(img: np.ndarray, block, t: float, dur: float) -> np.ndarray:
-    """Composite a text block, easing in and out; t runs 0..dur."""
+def draw(img: np.ndarray, block, t: float, dur: float, behind: bool = False) -> np.ndarray:
+    """Composite a text block, easing in and out; t runs 0..dur. behind: also shade the picture there."""
     if block is None or not 0 <= t <= dur:
         return img
     col, a, x, y = block
@@ -573,7 +603,7 @@ def draw(img: np.ndarray, block, t: float, dur: float) -> np.ndarray:
         return img
     rise = int((1 - float(ease(min(t / .6, 1)))) * img.shape[0] * .022)
     y = min(y + rise, img.shape[0] - a.shape[0])
-    out = img.copy()
+    out = shade(img, block, k).copy() if behind else img.copy()
     roi = out[y:y + a.shape[0], x:x + a.shape[1]].astype(np.float32)
     al = (a * k)[..., None]
     out[y:y + a.shape[0], x:x + a.shape[1]] = (roi * (1 - al) + col * al + .5).astype(np.uint8)
@@ -803,7 +833,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
                     x = draw(x, caps[j], (n - starts[j]) / FPS, min(d, 4.0))
             if dials is not None:
                 x = journey.draw(x, dials, n, p.gauge, p.units)
-            x = (draw_glass if p.lettering == "glass" else draw)(x, title, n / FPS - .15, title_s)
+            x = draw_glass(x, title, n / FPS - .15, title_s) if p.lettering == "glass" else draw(x, title, n / FPS - .15, title_s, True)
             if logo_n and n >= total - logo_n:
                 x = logo.draw(x, (n - total + logo_n) / logo_n, *p.cuts[-1].mark)
             if fade_n and n >= total - fade_n:

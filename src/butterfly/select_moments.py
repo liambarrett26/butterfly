@@ -125,6 +125,31 @@ def candidates(c: Clip, L: float) -> list[Pick]:
     return kept
 
 
+def spare(clips: list[Clip], L: float, have: list[Pick], want: int, usable: bool = False) -> list[Pick]:
+    """More windows when the good ones don't fill the reel: the least bad of the rest, never overlapping what's there.
+
+    Free fall, black frames and the like stay out as long as anything else is left. usable: only windows that pass the
+    quality gates, so the reel shows more of a good scene rather than something bad.
+    """
+    pool = []
+    for c in (c for c in clips if c.kind == "video" and c.q is not None):
+        d = min(L, c.duration)
+        for s in np.arange(0, max(c.duration - d, 0) + 1e-6, max(C.WINDOW_STRIDE, .5)):
+            lo, hi = int(s / C.DT), max(int((s + d) / C.DT), int(s / C.DT) + 1)
+            if usable and window_score(c, lo, hi) <= 0:
+                continue
+            dropped = float((c.gates["drop"][lo:hi] < .5).mean()) if "drop" in c.gates else 0.0
+            pool.append((float((c.interest[lo:hi] * np.maximum(c.q[lo:hi], .03)).mean()) * (1 - .99 * dropped), float(s), c, lo, hi, d))
+    pool.sort(key=lambda x: -x[0])
+    out: list[Pick] = []
+    for sc, s, c, lo, hi, d in pool:
+        if len(out) >= want:
+            break
+        if all(p.clip is not c or s + d <= p.start + .05 or p.start + p.src_dur <= s + .05 for p in [*have, *out]):
+            out.append(Pick(c, s, d, sc, why(c, lo, hi), _window_emb(c, s, s + d)))
+    return out
+
+
 # ------------------------------------------------------------------ selection
 
 def shots(c: Clip) -> list[tuple[float, float]] | None:

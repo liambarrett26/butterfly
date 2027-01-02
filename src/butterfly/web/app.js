@@ -32,9 +32,11 @@ let sending = 0, localRev = -1, shownDraft = -1, sendTimer = 0, filter = "all", 
 const video = $("video");
 
 async function api(path, body) {
-  const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  let r;
+  try { r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}); }
+  catch { throw Object.assign(new Error("Butterfly has stopped. Open it again to carry on: everything up to your last change is saved."), {offline: true}); }
   const d = await r.json().catch(() => ({error: "Butterfly stopped responding"}));
-  if (!r.ok) throw new Error(d.error || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(r.status === 403 ? "Butterfly was restarted. Use the window it opened." : d.error || r.statusText), {stale: d.stale, refused: r.status === 400, offline: r.status === 403});
   return d;
 }
 let toastTimer;
@@ -74,17 +76,35 @@ function change(f, {group} = {}) {
 }
 function send() {
   sending++;
+  status();
   clearTimeout(sendTimer);
-  sendTimer = setTimeout(attempt(async () => {
-    const n = sending;
-    try {
-      const r = await api("/api/project", {project: P, snap: $("snap").checked && send.snap});
-      send.snap = false;
-      localRev = r.rev;
-    } finally { if (n === sending) sending = 0; }
-    tick();
-  }), 350);
+  sendTimer = setTimeout(deliver, 350);
 }
+const payload = () => ({project: P, snap: $("snap").checked && !!send.snap, base: localRev < 0 ? undefined : localRev});
+let onTheWay = null;
+async function deliver() {                                // one at a time, each built on the one before
+  clearTimeout(sendTimer);
+  if (onTheWay) { await onTheWay; if (!sending) return; }
+  const n = sending, body = payload();
+  send.snap = false;
+  onTheWay = api("/api/project", body).then(r => {
+    localRev = r.rev; lost = false;
+    if (n === sending) sending = 0; else { clearTimeout(sendTimer); sendTimer = setTimeout(deliver, 350); }
+  }).catch(e => {
+    if (e.offline) { lost = true; send.snap = send.snap || body.snap; sendTimer = setTimeout(deliver, 2500); return; }
+    sending = 0; localRev = -1; undo.pop();                 // refused: go back to what Butterfly has
+    toast(e.message);
+  }).finally(() => { onTheWay = null; status(); });
+  await onTheWay;
+  tick();
+}
+let lost = false;
+function status() {
+  if (state.job && state.job.kind === "export" && !lost) return;
+  $("status").textContent = lost ? "Not saved. Butterfly has stopped" : sending ? "Saving…" : P && !["draft", "make"].includes(state.job?.kind) ? "Saved" : "";
+  $("status").classList.toggle("bad", lost);
+}
+addEventListener("pagehide", () => { if (sending && P) fetch("/api/project", {method: "POST", keepalive: true, headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload())}).catch(() => {}); });
 function travel(from, to) {
   if (!from.length) return;
   to.push(clone(P));
@@ -107,6 +127,7 @@ function fromMoment(m, dur) {
 }
 function useMoment(m, replace) {
   const c = selected();
+  if (replace && c && c.locked) return toast("This cut is locked. Unlock it first, or use + to add the moment after it");
   if (replace && c) {
     const n = fromMoment(m, c.dur);
     Object.assign(n, {transition: c.transition, tdur: c.tdur, text: c.text, id: newId()});
@@ -130,6 +151,7 @@ function render(soft) {
   drawLane();
   if (!soft) drawPane();
 }
+const gone = c => (state.missing || []).includes(c.source);
 const JOIN = {cut: "", fade: "◐", dip: "●", flash: "✦", whip: "»", whip_up: "⤒", zoom: "⊕", slide: "▸", leak: "☀"};
 const NAMES = {cut: "Straight cut", fade: "Crossfade", dip: "Dip to black", flash: "Flash", whip: "Whip", whip_up: "Whip up", zoom: "Zoom through", slide: "Slide", leak: "Light leak"};
 const SECTION = {intro: "Intro", build: "Build", main: "Main", break: "Break", final: "Finale", outro: "Outro"};
@@ -142,8 +164,8 @@ function drawLane() {
   const kids = [];
   let t = 0;
   P.cuts.forEach((c, i) => {
-    const e = el("div", {className: "cut" + (c.id === sel ? " sel" : ""), role: "option", tabIndex: 0, "aria-selected": c.id === sel,
-      "aria-label": `Cut ${i + 1}, ${c.source}, ${c.dur.toFixed(1)} seconds`, title: `${c.source} at ${mmss(c.start)}${reasons(c.why) ? "\n" + reasons(c.why) : ""}`,
+    const e = el("div", {className: "cut" + (c.id === sel ? " sel" : "") + (gone(c) ? " gone" : ""), role: "option", tabIndex: 0, "aria-selected": c.id === sel,
+      "aria-label": `Cut ${i + 1}, ${c.source}, ${c.dur.toFixed(1)} seconds`, title: `${gone(c) ? "This clip is missing from the folder\n" : ""}${c.source} at ${mmss(c.start)}${reasons(c.why) ? "\n" + reasons(c.why) : ""}`,
       style: {left: pc(t), width: `calc(${pc(c.dur)} - 3px)`}},
       el("div", {className: "tiles"}, ...tiles(c, c.dur / T * $("track").clientWidth)),
       el("span", {className: "d", textContent: c.dur.toFixed(1) + "s" + (c.speed !== 1 ? ` · ${+c.speed.toFixed(2)}×` : c.ramp !== "none" ? " · ramp" : "")}),
@@ -221,14 +243,18 @@ const PANES = {
   style: ["Style", () => [
     h3("Style"), hint("Changes the cutting, music, colour and joins together. Locked cuts stay."),
     el("div", {className: "cards"}, ...Object.entries(opt.styles).map(([k, v], i) => { const c = P.cuts[(i + 1) % P.cuts.length];
-      return el("button", {className: "card pic", "aria-pressed": k === P.style, onclick: () => remake({style: k})}, el("i", {style: {backgroundImage: `url("${lookOf(c, v.look)}")`}}), el("b", {textContent: v.label}), el("span", {textContent: v.about})); })),
+      return el("button", {className: "card pic", "aria-pressed": k === (making.style || P.style), onclick: () => remake({style: k})}, el("i", {style: {backgroundImage: `url("${lookOf(c, v.look)}")`}}), el("b", {textContent: v.label}), el("span", {textContent: v.about})); })),
     h3("Length"),
-    el("div", {className: "btns"}, ...[15, 30, 45, 60, 90].map(s => el("button", {textContent: s < 60 ? s + " s" : s / 60 + " min", "aria-pressed": Math.abs(P.length - s) < 3,
-      className: Math.abs(total() - s) < 3 ? "primary" : "", onclick: () => remake({length: s})}))),
+    el("div", {className: "btns"}, ...[15, 30, 45, 60, 90].map(s => el("button", {textContent: s < 60 ? s + " s" : s / 60 + " min", "aria-pressed": wanted() === s,
+      className: wanted() === s ? "primary" : "", onclick: () => remake({length: s})}))),
+    state.short > total() + 1 && !making.length ? el("div", {className: "note"}, `There are about ${Math.round(total())} seconds of good moments here, so the reel stops there. `,
+      el("button", {className: "small", textContent: `Fill ${mmss(state.short)} anyway`, onclick: () => remake({length: state.short, fill: true})})) : null,
+    state.skipped && state.skipped.length ? el("div", {className: "note"}, `${state.skipped.length} ${state.skipped.length === 1 ? "file" : "files"} couldn't be read and ${state.skipped.length === 1 ? "was" : "were"} left out: ${state.skipped.slice(0, 4).join(", ")}${state.skipped.length > 4 ? "…" : ""}`) : null,
     el("div", {className: "btns"}, el("button", {title: "Same style, new music and joins", onclick: () => remake({seed: Math.floor(Math.random() * 1e6)})}, icon("dice"), "Try another take"), el("button", {onclick: attempt(versions)}, "Earlier versions")),
     h3("Words"),
     text("Title", P.title, v => change(p => p.title = v, {group: "title"}), "No title"),
     text("Subtitle", P.subtitle, v => change(p => p.subtitle = v, {group: "sub"}), "No subtitle"),
+    /\p{Extended_Pictographic}/u.test(P.title + P.subtitle) ? hint("Emoji are left out of the video: the title lettering has none.") : null,
     select("Lettering", P.lettering, {...opt.lettering, auto: "Match the style"}, v => change(p => p.lettering = v)),
     state.trip && state.trip.clips && (state.trip.top > 2.5 || state.trip.km > .3) ? trip() : null,
     h3("Ending"),
@@ -274,6 +300,7 @@ const PANES = {
     const m = moments.find(x => x.source === c.source);
     return [
       h3(`Cut ${i + 1} of ${P.cuts.length}`), hint(`${c.source} · ${mmss(c.start)}`),
+      gone(c) ? el("div", {className: "note bad"}, "This clip is no longer in the folder. Put it back, or swap or remove this cut.") : null,
       c.kind === "video" && m ? film(c, i, m.length) : null,
       c.kind === "video" ? hint("Drag the frame to choose the moment.") : null,
       el("div", {className: "btns"},
@@ -310,7 +337,7 @@ const PANES = {
       opt.search ? el("form", {className: "find", role: "search", onsubmit: e => { e.preventDefault(); seek(e.target.q.value); }}, icon("search"),
         el("input", {name: "q", value: found ? found.q : "", placeholder: "Describe a moment: someone jumping in", "aria-label": "Search your footage", autocomplete: "off"}),
         found ? el("button", {type: "button", textContent: "Clear", onclick: () => { found = null; drawPane(); }}) : null) : null,
-      found ? hint(list.length ? `Best matches for “${found.q}”, closest first.` : `Nothing here looks like “${found.q}”.`) : null,
+      found ? hint(!list.length ? `Nothing here looks like “${found.q}”.` : list[0].close === false ? `Nothing here clearly shows “${found.q}”. These come nearest.` : `Best matches for “${found.q}”, closest first.`) : null,
       hint(c ? `Click to swap it in for cut ${P.cuts.indexOf(c) + 1}. Use + to add it after.` : "Click a moment to add it."),
       found ? null : el("div", {className: "row"}, el("select", {"aria-label": "Show", onchange: e => { filter = e.target.value; drawPane(); }}, ...Object.entries({all: "Everything good", unused: "Not in the reel", video: "Videos", photo: "Photos"}).map(([k, t]) => el("option", {value: k, textContent: t, selected: k === filter}))),
         el("button", {textContent: sortBest ? "Best first" : "By time", onclick: () => { sortBest = !sortBest; drawPane(); }})),
@@ -377,20 +404,28 @@ function film(c, i, length) {
   });
   return box;
 }
+const spot = id => [...$(id).querySelectorAll("button,input,select,[tabindex]")].indexOf(document.activeElement);
 function drawPane() {
-  $("tabs").replaceChildren(...Object.entries(PANES).map(([k, [name]]) => el("button", {textContent: name, role: "tab", "aria-selected": k === tab, onclick: () => { tab = k; drawPane(); }})));
-  const top = drawPane.tab === tab ? $("pane").scrollTop : 0;
+  const onTab = $("tabs").contains(document.activeElement);
+  $("tabs").replaceChildren(...Object.entries(PANES).map(([k, [name]]) => el("button", {textContent: name, role: "tab", tabIndex: k === tab ? 0 : -1, "aria-selected": k === tab, onclick: () => { tab = k; drawPane(); }})));
+  const top = drawPane.tab === tab ? $("pane").scrollTop : 0, at = spot("pane");
   $("pane").replaceChildren(...PANES[tab][1]().filter(Boolean));
   $("pane").scrollTop = top;
+  if (onTab) $("tabs").querySelector("[aria-selected=true]").focus();
+  else if (at >= 0 && drawPane.tab === tab) $("pane").querySelectorAll("button,input,select,[tabindex]")[at]?.focus({preventScroll: true});
   drawPane.tab = tab;
 }
 const song = path => path && reshape(p => Object.assign(p.music, {mode: "file", path: path.trim(), start: 0}));
+let making = {};                                            // what was just asked for, until it arrives
+const wanted = () => { const n = making.length || (state.short > total() + 1 ? state.short : total()); return [15, 30, 45, 60, 90].find(s => Math.abs(n - s) < 3); };
 const remake = attempt(async o => {
-  undo.push(clone(P)); redo = [];
-  clearTimeout(sendTimer); sending = 0;
-  const own = P.music.mode === "original" || o.style ? {} : {music: P.music};
-  if (P.cuts.some(c => c.locked)) await api("/api/project", {project: P, snap: false});
-  await api("/api/make", {style: P.style, aspect: P.aspect, length: Math.round(P.length), title: P.title, ...own, ...(P.music.mode === "file" ? {music: P.music} : {}), keep: P.cuts.some(c => c.locked), ...o});
+  if (!Object.keys(making).length) { undo.push(clone(P)); redo = []; }
+  making = {...making, ...o};
+  drawPane();
+  try {
+    if (sending) await deliver();
+    await api("/api/make", {style: P.style, aspect: P.aspect, length: Math.round(state.short > total() + 1 ? state.short : P.length), keep: P.cuts.some(c => c.locked), ...making});
+  } catch (e) { making = {}; drawPane(); throw e; }
   localRev = -1;
   tick();
 });
@@ -493,6 +528,7 @@ document.addEventListener("keydown", e => {
   if (e.key === " " && e.target.tagName !== "BUTTON") { e.preventDefault(); play(); }
   else if (e.key === "Enter" && e.target.classList.contains("cut")) { sel = e.target.dataset.id; tab = "cut"; render(); }
   else if (e.target.type === "range") return;
+  else if (e.target.getAttribute("role") === "tab" && e.key.startsWith("Arrow")) { e.preventDefault(); const k = Object.keys(PANES); tab = k[(k.indexOf(tab) + (e.key === "ArrowRight" ? 1 : k.length - 1)) % k.length]; drawPane(); }
   else if ((e.key === "Backspace" || e.key === "Delete") && i >= 0) { e.preventDefault(); removeCut(sel); }
   else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && P) {
     e.preventDefault();
@@ -506,12 +542,14 @@ document.addEventListener("keydown", e => {
 $("undo").onclick = () => travel(undo, redo); $("redo").onclick = () => travel(redo, undo);
 
 // ------------------------------------------------------------------ export and opening
-let exporting = 0, before = "";
+let exporting = null;                                       // {at: when it began, n: exports finished before it}; outlives a reload
+try { exporting = JSON.parse(sessionStorage.getItem("export")); } catch { /* private window */ }
+const keepExport = x => { exporting = x; try { x ? sessionStorage.setItem("export", JSON.stringify(x)) : sessionStorage.removeItem("export"); } catch { /* private window */ } };
 $("export").onclick = () => {
   const d = $("dlg"), shapes = new Set([P.aspect]);
   let res = 1080;
   const names = {"16:9": "YouTube and TV", "9:16": "Reels, Shorts, TikTok", "1:1": "Square posts", "4:5": "Instagram feed"};
-  const go = el("button", {className: "primary big", textContent: "Export", onclick: () => { d.close(); exporting = Date.now(); before = state.exported; attempt(async () => { await api("/api/export", {res, aspects: opt.aspects.filter(a => shapes.has(a))}); tick(); })(); }});
+  const go = el("button", {className: "primary big", textContent: "Export", onclick: () => { d.close(); keepExport({at: Date.now(), n: state.finished}); attempt(async () => { try { if (sending) await deliver(); await api("/api/export", {res, aspects: opt.aspects.filter(a => shapes.has(a))}); } catch (e) { keepExport(null); throw e; } tick(); })(); }});
   const size = el("p", {className: "hint"});
   const say = () => { const n = shapes.size, mb = total() * (res > 1080 ? 55 : 18) / 8 * n; go.disabled = !n; go.textContent = n > 1 ? `Export ${n} videos` : "Export"; size.textContent = `${mmss(total())} each, roughly ${Math.max(Math.round(mb / 5) * 5, 5)} MB in all. Saved next to your clips.`; };
   const pick = (k, label, sub, on, press) => el("button", {className: "opt", "aria-pressed": on, onclick: e => press(e.currentTarget)}, el("b", {textContent: label}), el("span", {textContent: sub}));
@@ -531,7 +569,8 @@ function finished(files) {
     el("div", {className: "btns end"}, opt.dialog ? el("button", {textContent: "Show in Finder", onclick: () => api("/api/reveal", {})}) : null, el("button", {className: "primary", textContent: "Done", onclick: () => { v.pause(); d.close(); }})));
   if (!d.open) d.showModal();
 }
-const open_ = attempt(async folder => { homeOpen = false; await api("/api/open", {folder}); P = null; undo = []; redo = []; sel = null; localRev = -1; shownDraft = -1; opening = true; await tick(); });
+const open_ = attempt(async folder => { homeOpen = false; await api("/api/open", {folder}); P = null; undo = []; redo = []; sel = null; making = {}; localRev = -1; shownDraft = -1; opening = true; tick.error = ""; tick.files = ""; video.pause(); video.removeAttribute("src"); video.load(); await tick(); });
+$("busyBack").onclick = attempt(async () => { await api("/api/close", {}); opening = false; P = null; homeOpen = true; await home(); });
 let opening = false, firstLook = false;
 function reveal() {                                       // the first time a folder becomes a reel, say so and play it
   firstLook = false;
@@ -548,9 +587,9 @@ let homeOpen = false;
 async function home() {
   opt = await api("/api/options");
   $("choose").hidden = document.querySelector(".or").hidden = !opt.dialog;
-  const cards = opt.recent.map(r => el("button", {className: "reel", title: r.path, onclick: () => { homeOpen = false; P && r.path === P.folder ? tick() : open_(r.path); }},
+  const cards = opt.recent.map(r => el("div", {className: "reelbox"}, el("button", {className: "off icon", title: "Take off this list. The folder and your reel stay as they are.", "aria-label": `Take ${r.title || r.name} off this list`, textContent: "×", onclick: attempt(async () => { await api("/api/forget", {path: r.path}); await home(); })}), el("button", {className: "reel", title: r.path, onclick: () => { homeOpen = false; P && r.path === P.folder ? tick() : open_(r.path); }},
     el("i", r.cover ? {style: {backgroundImage: `url("/cover?i=${r.i}&v=${Math.round(r.at)}")`}} : {className: "none"}), el("b", {textContent: r.title || r.name}),
-    el("span", {textContent: r.at ? [r.name !== r.title ? r.name : "", r.style, mmss(r.length), ago(r.at)].filter(Boolean).join(" · ") : r.path.replace(/^\/(Users|home)\/[^/]+/, "~")})));
+    el("span", {textContent: r.at ? [r.name !== r.title ? r.name : "", r.style, mmss(r.length), ago(r.at)].filter(Boolean).join(" · ") : "No reel yet"}))));
   $("recent").replaceChildren(...(cards.length ? [el("h2", {textContent: "Your reels"}), el("div", {className: "reels"}, ...cards)] : []));
   show("home");
 }
@@ -562,10 +601,12 @@ async function tick() {
   ticking = true; clearTimeout(timer);
   try {
     state = await api("/api/state");
+    if (tick.off) { tick.off = lost = false; $("toast").hidden = true; }
     const j = state.job, busy = j.kind === "open" || (j.kind === "make" && !P) || (!state.project && state.queued.length);
     if (state.error && state.error !== tick.error) { toast(state.error); if (!state.project) { homeOpen = false; opening = false; await home(); } }
     tick.error = state.error;
     if (state.project && !sending && state.folder && !busy && state.rev !== -1 && (localRev === -1 || state.rev === localRev || state.rev > localRev)) {
+      if (state.job.kind !== "make" && !state.queued.includes("make")) making = {};
       const fresh = state.rev !== tick.rev, changed = JSON.stringify(P) !== JSON.stringify(state.project);
       P = state.project; localRev = state.rev; tick.rev = state.rev;
       if (state.folder !== lastFolder || (!moments.length && state.moments)) { moments = await api("/api/moments"); lastFolder = state.folder; shots = null; found = null; picked.clear(); }
@@ -580,6 +621,7 @@ async function tick() {
       if (!homeOpen) show("busy");
       moments = []; lastFolder = "";
       if (j.kind === "make") firstLook = true;
+      $("busyBar").parentNode.classList.toggle("wait", j.share < .01);
       $("busyTitle").textContent = j.kind === "make" ? "Cutting your reel" : "Watching your footage";
       const files = state.files || [], done = new Set(state.done);
       if (files.length && tick.files !== files.join()) { tick.files = files.join(); $("reelstrip").replaceChildren(...files.slice(0, 48).map(f => { const i = el("i", {}); i.dataset.f = f; return i; })); }
@@ -590,26 +632,29 @@ async function tick() {
     } else if (!state.project && !state.folder && $("home").hidden) await home();
     const work = ["draft", "make", "export"].includes(j.kind);
     $("veil").classList.toggle("on", work); $("veilBar").style.width = 100 * j.share + "%";
-    $("veilMsg").textContent = {draft: "Updating preview", make: "Cutting your reel", export: "Exporting"}[j.kind] || "";
+    $("veilMsg").textContent = {draft: "Updating preview", make: "Cutting your reel", export: state.draft !== state.rev ? "Exporting. The preview catches up afterwards" : "Exporting"}[j.kind] || "";
+    if (!sending && !work) lost = false;
     if (j.kind === "export") {
-      const gone = (Date.now() - exporting) / 1000, left = exporting && j.share > .08 ? gone / j.share * (1 - j.share) : 0;
+      const spent = (Date.now() - exporting?.at) / 1000, left = exporting && j.share > .08 ? spent / j.share * (1 - j.share) : 0;
       $("status").replaceChildren(`Exporting ${Math.round(100 * j.share)}%` + (left ? `, ${left < 60 ? Math.max(Math.round(left / 5) * 5, 5) + " s" : Math.round(left / 60) + " min"} left ` : " "), el("button", {className: "ghost small", textContent: "Cancel", onclick: () => api("/api/cancel", {})}));
-    } else $("status").textContent = work ? "" : P ? "Saved" : "";
+    } else status();
     $("export").disabled = j.kind === "export";
-    if (exporting && j.kind !== "export" && !state.queued.includes("export") && Date.now() - exporting > 600) {
-      exporting = 0;
-      if (state.exported !== before && !state.error) finished(state.exports);
+    if (exporting && j.kind !== "export" && !state.queued.includes("export") && Date.now() - exporting.at > 600) {
+      const done = state.finished > exporting.n;
+      keepExport(null);
+      if (done) finished(state.exports);
     }
     if (state.draft >= 0 && state.draft !== shownDraft && P) {
       const at = video.currentTime, playing = !video.paused;
-      if (shownDraft < 0 && firstLook) reveal();
+      const first = shownDraft < 0;
+      if (first && firstLook) reveal();
       shownDraft = state.draft; loadWave();
       video.src = "/draft.mp4?v=" + state.draft + "-" + Date.now();
-      video.onloadedmetadata = () => { video.currentTime = Math.min(at, Math.max(video.duration - .1, 0)); if (playing) video.play().catch(() => {}); };
+      video.onloadedmetadata = () => { video.currentTime = Math.min(first ? 0 : at, Math.max(video.duration - .1, 0)); if (playing) video.play().catch(() => {}); };
     }
     timer = setTimeout(tick, work || busy || opening || sending ? 350 : 1500);
   } catch (e) {
-    toast(e.message);
+    if (e.offline) { if (!tick.off) toast(e.message); tick.off = true; lost = true; status(); } else toast(e.message);
     timer = setTimeout(tick, 3000);
   } finally { ticking = false; if (again) { again = false; tick(); } }
 }
@@ -619,5 +664,6 @@ async function tick() {
     return el("button", {title: {"16:9": "Widescreen", "9:16": "Phone, Reels and Shorts", "1:1": "Square", "4:5": "Feed"}[a], onclick: () => change(p => p.aspect = a)}, el("i", {style: {width: w * k + "px", height: h * k + "px"}}), a); }));
   for (const b of $("aspect").children) b.dataset.v = b.textContent;
   state = await api("/api/state");
+  tick.error = state.error;                                // already shown before this page was loaded
   if (state.folder || state.queued.length || state.job.kind) { opening = !state.project; tick(); } else { await home(); tick(); }
 })().catch(e => toast(e.message));
