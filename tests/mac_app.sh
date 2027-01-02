@@ -16,7 +16,17 @@ for i in $(seq 120); do [ -s "$clips/.butterfly/wings.jpg" ] && break; sleep 1; 
 sleep 4; screencapture -x "$out/2-editor.png"
 keys() { osascript -e "tell application \"System Events\" to $1" || true; }
 keys 'set position of window 1 of process "Butterfly" to {0, 30}'
-keys 'click at {182, 52}'                                  # Footage, in the page's own top bar, where the title bar also is
+cat > "$clips/../click.swift" <<'SWIFT'
+import CoreGraphics
+import Foundation
+let at = CGPoint(x: Double(CommandLine.arguments[1])!, y: Double(CommandLine.arguments[2])!)
+for kind in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+    CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: at, mouseButton: .left)?.post(tap: .cghidEventTap)
+    usleep(120_000)
+}
+SWIFT
+swiftc -o "$clips/../click" "$clips/../click.swift"
+"$clips/../click" 182 52                                   # Footage, in the page's own top bar, where the title bar also is
 keys 'keystroke "k" using command down'
 sleep 2; screencapture -x "$out/2b-footage-playing.png"
 keys 'keystroke "0" using command down'

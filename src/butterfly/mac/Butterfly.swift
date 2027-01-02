@@ -47,6 +47,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     var waiting: URL?                                    // a folder opened before the window was ready
     var screen = "", folder = "", canUndo = false, canRedo = false, hasCut = false, exporting = false, quitting = false
     var press: NSEvent?
+    var barPress = false
     let recent = NSMenu(title: "Open Recent")
     let barHeight: CGFloat = 44
 
@@ -83,7 +84,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         placeLights()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] e in self?.press = e; return e }
+        NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] in event in
+            guard let self else { return event }
+            return self.mouse(event)
+        }
         startEngine()
     }
 
@@ -186,6 +190,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     func windowDidEnterFullScreen(_ n: Notification) { send("wide", true) }
     func windowWillExitFullScreen(_ n: Notification) { send("wide", false) }
     func windowDidExitFullScreen(_ n: Notification) { placeLights() }
+
+    /// The title bar lies over the page's top bar and would take its clicks, so they are handed to the page.
+    func mouse(_ e: NSEvent) -> NSEvent? {
+        guard e.window === window else { return e }
+        if e.type == .leftMouseDown {
+            press = e
+            let inBar = e.locationInWindow.y > window.frame.height - barHeight && e.locationInWindow.y < window.frame.height - 4
+            barPress = inBar && e.locationInWindow.x > 84 && e.locationInWindow.x < window.frame.width - 6 && !window.styleMask.contains(.fullScreen) && window.attachedSheet == nil
+        }
+        guard barPress else { return e }
+        switch e.type {
+        case .leftMouseDown: window.makeFirstResponder(page); page.mouseDown(with: e)
+        case .leftMouseDragged: page.mouseDragged(with: e)
+        default: barPress = false; page.mouseUp(with: e)
+        }
+        return nil
+    }
 
     // MARK: folders
 
