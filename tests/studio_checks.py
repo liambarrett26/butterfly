@@ -305,6 +305,14 @@ def director_checks(clips, folder: Path) -> dict:
     director.whole_faces(apart2, [(1.0, [(.34, .5, .12, .22), (.66, .5, .12, .22)])], 3414, 1920, 1080, 1920)
     one = apart2.focus[0][1]
     alone = min(abs(one - .34), abs(one - .66)) < half - .06
+    pair, room = [(.33, .45, .12, .22), (.62, .5, .12, .22)], Cut("x", dur=2, focus=[[0.0, .33, .5]], roll=3.0)
+    stepped = director.step_back(room, [(t, pair) for t in (.5, 1.5)], 3414, 1920, 1080, 1920) and .55 < room.room < .9 and room.roll == 0
+    near = Cut("x", dur=2, focus=[[0.0, .5, .5]])
+    stays_full = not director.step_back(near, [(1.0, [(.44, .5, .08, .2), (.56, .5, .08, .2)])], 3414, 1920, 1080, 1920) and near.room == 1
+    flat = np.full((1920, 3414, 3), 200, np.uint8)
+    flat[:, int(.25 * 3414):int(.27 * 3414)] = flat[:, int(.68 * 3414):int(.70 * 3414)] = 0      # the outer edges of both faces
+    shown = engine.layer(flat, room, "fill", 1.0, 0.0, 1080, 1920)
+    bands = shown.shape == (1920, 1080, 3) and shown[20, 540, 0] < 160 and shown[960, 540, 0] == 200 and (shown[960, :540, 0] == 0).any() and (shown[960, 540:, 0] == 0).any()
     whole = director.make(clips, folder, length=45, style="sunny", fill=True).total
     album = folder / "album"
     album.mkdir(exist_ok=True)
@@ -327,6 +335,7 @@ def director_checks(clips, folder: Path) -> dict:
         "director: never uses the drop": all(safe),
         "director: locked cuts survive a change of style": kept,
         "director: an upright crop keeps both faces of a pair, or one of them whole": both and alone,
+        "director: an upright reel steps back to fit two faces in, over a soft surround": stepped and stays_full and bands,
         "director: another take shows other moments": fresh >= 1,
         "director: every locked cut stays when the reel is made shorter": everyone,
         "director: changing one cut leaves the others alone": others < .16 or others,

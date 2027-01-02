@@ -54,6 +54,7 @@ class Cut:
     tdur: float = 0.0                   # s of that transition, centred on the boundary
     fit: str = "auto"                   # auto | fill (crop, following the subject) | fit (blurred surround)
     focus: list = field(default_factory=list)   # [[s from cut start, x, y]] subject position, 0..1
+    room: float = 1.0                   # below 1 a crop steps back to fit everyone in, over a blurred surround
     move: str = "none"                  # none | in | out | left | right: slow camera move
     roll: float = 0.0                   # degrees to turn the picture, to level the horizon
     sway: list = field(default_factory=list)    # [[s from cut start, degrees added to roll]]: horizon lock while the camera tilts
@@ -186,7 +187,7 @@ def _cut(d: dict) -> Cut:
             raise ValueError(f"unknown {name} {getattr(c, name)!r}")
     c.start, c.dur, c.speed = max(c.start, 0.0), min(max(c.dur, .2), 60.0), min(max(c.speed, .1), 8.0)
     c.tdur, c.roll, c.turn = min(max(c.tdur, 0.0), 2.0), min(max(c.roll, -45.0), 45.0), c.turn % 4
-    c.head = min(max(c.head, .1), .9)
+    c.head, c.room = min(max(c.head, .1), .9), min(max(c.room, .2), 1.0)
     c.volume = min(max(c.volume, 0.0), 4.0)
     c.focus = [[float(x) for x in p[:3]] for p in (d.get("focus") or []) if len(p) >= 3][:400]
     c.sway = [[float(x[0]), min(max(float(x[1]), -45.0), 45.0)] for x in (d.get("sway") or []) if len(x) >= 2][:400]

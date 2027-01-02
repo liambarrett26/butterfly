@@ -316,7 +316,7 @@ def camera(c: Cut, iw: int, ih: int, t: float, kick: float, w: int, h: int) -> t
     roll = roll_at(c, t)
     z *= roll_zoom(c, iw, ih, w, h)                              # constant over the cut, so the picture never breathes
     base = max(w / iw, h / ih)                                   # 1 for video (decoded to size)
-    s = base * z
+    s = base * z * (c.room if c.fit == "auto" else 1)
     fx, fy = focus_at(c, t)
     vw, vh = w / s, h / s                                        # visible source window
     a = math.radians(roll)
@@ -343,10 +343,7 @@ def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: 
     if mode == "fit":
         u = float(np.clip(t / max(c.dur, 1e-6), -.2, 1.2))
         z = (1 + kick) * (1 + ZOOM_MOVE * max({"in": u, "out": 1 - u}.get(c.move, 0), 0))
-        sm = cv2.resize(img, (max(w // 16, 2), max(h // 16, 2)), interpolation=cv2.INTER_AREA) if abs(iw / ih - w / h) < .05 else \
-            _cover(img, max(w // 16, 2), max(h // 16, 2))
-        bg = cv2.resize(cv2.GaussianBlur(sm, (0, 0), 3), (w, h), interpolation=cv2.INTER_LINEAR)
-        bg = cv2.convertScaleAbs(bg, alpha=.6)
+        bg = _surround(img, w, h)
         k = z
         nw, nh = min(round(iw * k), w if iw * k >= w else 10 ** 9), min(round(ih * k), 10 ** 9)
         fg = cv2.resize(img, (round(iw * k), round(ih * k)), interpolation=cv2.INTER_LINEAR) if abs(k - 1) > 1e-3 else img
@@ -363,12 +360,30 @@ def layer(img: np.ndarray, c: Cut, mode: str, t: float, kick: float, w: int, h: 
     left, iw = strip or (0, iw)
     s, roll, cx, cy = camera(c, iw, ih, t, kick, w, h)
     cx -= left
+    if s * ih < h - 1:                                           # stepped back to fit everyone in: soft bands above and below
+        out = cv2.warpAffine(img, matrix(s, 0.0, cx, cy, w, h), (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+        y, soft = math.ceil((h - s * ih) / 2), max(round(h * .03), 2)
+        melt = np.clip((np.arange(y + soft) - y + 1) / soft, 0, 1)[:, None, None].astype(np.float32)    # the edge melts into the band
+        for band in (out[:y + soft], out[::-1][:y + soft]):        # the picture's own top and bottom, mirrored, blurred and dimmed
+            far = cv2.GaussianBlur(cv2.resize(band, (max(w // 16, 2), max(len(band) // 16, 2)), interpolation=cv2.INTER_AREA), (0, 0), 2.5)
+            band[:] = (cv2.resize(far, (w, len(band))) * (.72 * (1 - melt)) + band * melt).astype(np.uint8)
+        return out
     if not roll and abs(s - 1) < 1e-4:
         x0, y0 = max(int(round(cx - w / 2)), 0), int(round(cy - h / 2))
         out = img[y0:y0 + h, x0:x0 + w]
         if out.shape[:2] == (h, w):
             return out
     return cv2.warpAffine(img, matrix(s, roll, cx, cy, w, h), (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+
+
+def _surround(img: np.ndarray, w: int, h: int) -> np.ndarray:
+    """A dim, blurred copy of the picture that fills the frame, to lay the sharp one on."""
+    import cv2
+    ih, iw = img.shape[:2]
+    sm = cv2.resize(img, (max(w // 16, 2), max(h // 16, 2)), interpolation=cv2.INTER_AREA) if abs(iw / ih - w / h) < .05 else \
+        _cover(img, max(w // 16, 2), max(h // 16, 2))
+    bg = cv2.resize(cv2.GaussianBlur(sm, (0, 0), 3), (w, h), interpolation=cv2.INTER_LINEAR)
+    return cv2.convertScaleAbs(bg, alpha=.6)
 
 
 def _cover(img, w, h):

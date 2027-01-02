@@ -286,6 +286,31 @@ def whole_faces(cut: Cut, seen: list, iw: int, ih: int, w: int, h: int) -> None:
     cut.focus = [[was[0], round(float(np.clip(x, 0, 1)), 3), was[2]]] if best < now - .04 else [was]
 
 
+def step_back(cut: Cut, seen: list, iw: int, ih: int, w: int, h: int) -> bool:
+    """When two faces or more don't fit an upright crop, show more of the picture, as much as they need, over a soft
+    surround. seen: [(t, faces)]. Close faces only: nobody minds a passer-by at the edge."""
+    if cut.fit != "auto" or iw * h <= ih * w * 1.03:
+        return False
+    groups = []
+    for t, faces in seen:
+        big = max((b[2] * b[3] for b in faces), default=0)
+        main = [(x - .6 * bw, y - .7 * bh, x + .6 * bw, y + .55 * bh) for x, y, bw, bh in faces if bw * bh > .3 * big and bh > .1]
+        if len(main) > 1:
+            groups.append((t, main))
+    if len(groups) < max(.4 * sum(bool(f) for _, f in seen), 1):
+        return False
+    if max(_lost(cut, [(t, [b])], iw, ih, w, h) for t, main in groups for b in main) < .12:
+        return False                                               # everybody is in already
+    spans = [(t, max(min(b[0] for b in m), 0), min(max(b[2] for b in m), 1)) for t, m in groups]
+    path = smooth_path([[t, (a + b) / 2, .5] for t, a, b in spans], cut.dur)
+    centre = lambda t: float(np.interp(t, [q[0] for q in path], [q[1] for q in path]))
+    need = 2 * max(max(centre(t) - a, b - centre(t)) for t, a, b in spans)
+    shown = w / h * ih / iw                                        # share of the width a full-height crop shows
+    cut.room = round(float(np.clip(shown / max(need, 1e-3), max(C.STEP_BACK_MOST, shown), .88)), 3)     # a sliver of a band looks like a mistake
+    cut.focus, cut.roll, cut.sway, cut.move = path, 0.0, [], "none"
+    return True
+
+
 def keep_heads(cut: Cut, heads: list, iw: int, ih: int, w: int, h: int) -> None:
     """Ease off the slow zoom, then the levelling, when they would crop someone's head."""
     full = (cut.roll, cut.sway, cut.move)
@@ -358,7 +383,13 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
     if cut.kind == "photo":
         frames = photo_sample(path)
         cut.focus = [[0.0, *subject(frames[0], people)]] if len(frames) else []
-        cut.grade = measure(frames)
+        cut.grade, cut.room = measure(frames), 1.0
+        if len(frames) and people is not None:
+            w, h = p.size(1080)
+            mode, dw, dh = placement(cut, frames[0].shape[1], frames[0].shape[0], w, h)
+            move = cut.move
+            if mode == "fill" and step_back(cut, [(0.0, people.boxes(np.ascontiguousarray(frames[0]))[0])], dw, dh, w, h):
+                cut.move = move                                    # a still picture needs its slow drift
         return cut
     i, span = info_of(path), source_span(cut)
     w, h = p.size(1080)
@@ -382,10 +413,13 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
     cut.grade = measure(frames, under)
     if cut.turn == 2:
         frames = frames[:, ::-1, ::-1]
+    cut.room = 1.0
     if crops:
         cut.focus = smooth_path(follow([(a * cut.dur, np.ascontiguousarray(f)) for a, f in zip(at, frames)], people, cut.grade), cut.dur)
         if people is not None:
-            whole_faces(cut, [(a * cut.dur, people.boxes(np.ascontiguousarray(f))[0]) for a, f in zip(at, frames)], dw, dh, w, h)
+            faces = [(a * cut.dur, people.boxes(np.ascontiguousarray(f))[0]) for a, f in zip(at, frames)]
+            whole_faces(cut, faces, dw, dh, w, h)
+            step_back(cut, faces, dw, dh, w, h)
     if check:
         keep_heads(cut, [(a * cut.dur, _heads(np.ascontiguousarray(f), people)) for a, f in zip(at, frames)], dw, dh, w, h)
     cut.mark = []
