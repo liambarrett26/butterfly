@@ -642,7 +642,7 @@ async function tick() {
     }
     if (busy || (opening && !state.project)) {
       if (!homeOpen) show("busy");
-      if (j.kind === "open") { undo = []; redo = []; }
+      if (j.kind === "open") { undo = []; redo = []; tab = "style"; sel = null; }
       moments = []; lastFolder = "";
       if (j.kind === "make") firstLook = true;
       $("busyBar").parentNode.classList.toggle("wait", j.share < .01);
