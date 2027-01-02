@@ -145,6 +145,7 @@ class Studio:
         self.samples = Path(tempfile.mkdtemp(prefix="butterfly_samples_"))
         atexit.register(shutil.rmtree, self.samples, True)
         self.sample_lock = threading.Lock()
+        self.seen = time.monotonic()                     # when the window last asked for anything
         self.measured: dict[str, dict] = {}              # what a cut said before it was measured: id -> values
         self.stale: dict[str, bool] = {}                 # cuts to measure again: id -> from scratch?
         self.thumb_slots = threading.Semaphore(4)
@@ -567,6 +568,7 @@ class Studio:
     # ---------------------------------------------------------------- what the window shows
 
     def state(self) -> dict:
+        self.seen = time.monotonic()
         with self.lock:
             p = self.project
             d = {"folder": str(self.folder) if self.folder else "", "job": self.job, "queued": [q[0] for q in self.queue], "error": self.error,
@@ -954,7 +956,8 @@ def install_app(where: Path | None = None) -> Path:
     if platform.system() != "Darwin":
         sys.exit("The Mac app needs macOS")
     import plistlib
-    if subprocess.run(["xcrun", "--find", "swiftc"], capture_output=True).returncode:
+    env = {k: v for k, v in os.environ.items() if k != "SDKROOT"}      # conda may leave an empty or stale one
+    if subprocess.run(["xcrun", "--sdk", "macosx", "--find", "swiftc"], capture_output=True, env=env).returncode:
         sys.exit("Building the app needs Apple's Command Line Tools. Run `xcode-select --install`, then try again.")
     app = (where or Path.home() / "Applications") / "Butterfly.app"
     with tempfile.TemporaryDirectory() as td:                  # built aside, so a failed build leaves the old app alone
@@ -962,8 +965,8 @@ def install_app(where: Path | None = None) -> Path:
         mac, art = new / "Contents" / "MacOS", new / "Contents" / "Resources"
         mac.mkdir(parents=True)
         art.mkdir()
-        r = subprocess.run(["xcrun", "swiftc", "-O", "-swift-version", "5", "-target", f"{platform.machine()}-apple-macos14.0", "-o", str(mac / "Butterfly"),
-                            str(Path(__file__).parent / "mac" / "Butterfly.swift")], capture_output=True, text=True)
+        r = subprocess.run(["xcrun", "--sdk", "macosx", "swiftc", "-O", "-swift-version", "5", "-target", f"{platform.machine()}-apple-macos14.0", "-o", str(mac / "Butterfly"),
+                            str(Path(__file__).parent / "mac" / "Butterfly.swift")], capture_output=True, text=True, env=env)
         if r.returncode:
             sys.exit(f"The app couldn't be built:\n{r.stderr}")
         app_icon().save(art / "Butterfly.icns")
@@ -975,7 +978,7 @@ def install_app(where: Path | None = None) -> Path:
             "LSMinimumSystemVersion": "14.0", "LSApplicationCategoryType": "public.app-category.video", "NSHighResolutionCapable": True,
             "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
             "CFBundleDocumentTypes": [{"CFBundleTypeName": "Folder of clips", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate", "LSItemContentTypes": ["public.folder"]}],
-            "ButterflyPython": sys.executable, "ButterflyPath": path}))
+            "ButterflyPython": sys.executable, "ButterflySource": str(Path(__file__).resolve().parents[1]), "ButterflyPath": path}))
         subprocess.run(["codesign", "--force", "--sign", "-", str(new)], check=True, capture_output=True)
         app.parent.mkdir(parents=True, exist_ok=True)
         if app.exists():
@@ -992,6 +995,7 @@ def main() -> None:
     ap.add_argument("--no-clip", action="store_true", help="skip the vision models (faster, less clever)")
     ap.add_argument("--install", action="store_true", help="build Butterfly.app into ~/Applications (macOS), then exit")
     ap.add_argument("--with-window", action="store_true", help=argparse.SUPPRESS)      # started by Butterfly.app: stop when its input closes
+    ap.add_argument("--quit-when-closed", action="store_true", help="in a browser: stop a few minutes after its window is closed")
     args = ap.parse_args()
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
@@ -1012,6 +1016,12 @@ def main() -> None:
             st.cancel.set()
             srv.shutdown()
         threading.Thread(target=watch, daemon=True).start()
+    if args.quit_when_closed:
+        def idle():                                      # an open window asks for news at least once a minute
+            while time.monotonic() - st.seen < 300 or st.job["kind"]:
+                time.sleep(20)
+            srv.shutdown()
+        threading.Thread(target=idle, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     atexit.register(st.proxies.stop)
     try:

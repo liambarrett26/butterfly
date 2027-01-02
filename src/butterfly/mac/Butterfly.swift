@@ -98,7 +98,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         let p = Process(), out = Pipe(), keep = Pipe()
         p.executableURL = URL(fileURLWithPath: python)
         p.arguments = ["-u", "-m", "butterfly.app", "--no-open", "--with-window"]
-        p.environment = ProcessInfo.processInfo.environment.merging(["PATH": info["ButterflyPath"] as? String ?? "/opt/homebrew/bin:/usr/bin:/bin"]) { $1 }
+        var env = ["PATH": info["ButterflyPath"] as? String ?? "/opt/homebrew/bin:/usr/bin:/bin"]
+        if let source = info["ButterflySource"] as? String { env["PYTHONPATH"] = source }      // the copy that built this app, whichever else Python knows
+        p.environment = ProcessInfo.processInfo.environment.merging(env) { $1 }
         p.standardInput = keep
         p.standardOutput = out
         p.standardError = out
