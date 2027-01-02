@@ -12,6 +12,7 @@ import numpy as np
 from scipy.ndimage import laplace, uniform_filter1d
 
 from . import config as C
+from .weights import GPU
 
 
 # ------------------------------------------------------------------ frames
@@ -49,7 +50,7 @@ def iter_frames(path: Path, fps: float, width: int, batch: int):
     w0, h0 = display_size(path)
     h = max(2, int(round(width * h0 / w0 / 2)) * 2)
     cmd = ["ffmpeg", "-v", "error"]
-    if platform.system() == "Darwin":
+    if platform.system() == "Darwin" and w0 * h0 > 1920 * 1088:      # up to 1080p the processor cores are quicker
         cmd += ["-hwaccel", "videotoolbox"]
     cmd += ["-i", str(path), "-map", "0:v:0", "-vf", f"fps={fps},scale={width}:{h}",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
@@ -85,6 +86,29 @@ def classic_metrics(frames: np.ndarray, prev_gray: np.ndarray | None):
     change = np.abs(gray - prevs).mean(axis=(1, 2))
     return {"sharpness": sharp, "luma": luma, "blown": blown, "colour": colour,
             "change": change}, gray[-1]
+
+
+def covered(frames: np.ndarray) -> np.ndarray:
+    """0..1 per frame: how much of it is black and blurry while the rest is well lit: a door frame, a sleeve or a bag in front of the lens."""
+    import cv2
+    out = []
+    for f in frames:
+        g = cv2.resize(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY), (160, max(2, round(160 * f.shape[0] / f.shape[1]))), interpolation=cv2.INTER_AREA).astype(np.float32)
+        smooth = cv2.GaussianBlur(np.abs(g - cv2.GaussianBlur(g, (0, 0), 2)), (0, 0), 2) < 2
+        black = (g < 38) & smooth
+        rest = g[~black]
+        out.append(float(black.mean()) if rest.size > .05 * g.size and np.percentile(rest, 60) > 60 else 0.0)
+    return np.array(out, np.float32)
+
+
+def water_colour(frames: np.ndarray) -> np.ndarray:
+    """0..1 per frame: does the light look filtered by water? Red is the weakest colour almost everywhere, and
+    nothing bright is neutral (above water there is nearly always a cloud, glare or something white)."""
+    f = frames[:, ::2, ::2].reshape(len(frames), -1, 3).astype(np.float32) / 255
+    spread = f.max(2) - f.min(2)
+    no_red = ((f[..., 0] <= f[..., 1]) & (f[..., 0] <= f[..., 2] + .03) & (spread > .06)).mean(1)
+    neutral = ((spread < .10) & (f.max(2) > .5)).mean(1)
+    return np.clip((no_red - .5) / .2, 0, 1) * np.clip((.10 - neutral) / .05, 0, 1)
 
 
 # ------------------------------------------------------------------ optical flow
@@ -136,7 +160,8 @@ class ClipScorer:
             self.device = "cuda"
         else:
             self.device = "cpu"
-        self.model = open_clip.create_model(model_name, pretrained=pretrained).to(self.device).eval()
+        from .weights import local_first
+        self.model = local_first(lambda: open_clip.create_model(model_name, pretrained=pretrained)).to(self.device).eval()
         cfg = getattr(self.model.visual, "preprocess_cfg", {}) or {}
         size = cfg.get("size", 224)
         self.size = size[0] if isinstance(size, (tuple, list)) else size
@@ -144,7 +169,7 @@ class ClipScorer:
                                  device=self.device).view(1, 3, 1, 1)
         self.std = torch.tensor(cfg.get("std", (0.26862954, 0.26130258, 0.27577711)),
                                 device=self.device).view(1, 3, 1, 1)
-        tok = open_clip.get_tokenizer(model_name)
+        tok = self.tokenise = open_clip.get_tokenizer(model_name)
 
         with torch.no_grad():
             def enc(texts):
@@ -152,9 +177,19 @@ class ClipScorer:
                 return e / e.norm(dim=-1, keepdim=True)
             self.pos = enc(C.POSITIVE_PROMPTS)
             self.neg = enc(C.NEGATIVE_PROMPTS)
+            self.ordinary = enc(C.ORDINARY_PROMPTS)
             self.aes = enc([C.AESTHETIC_POS, C.AESTHETIC_NEG])
+            self.water = enc(C.UNDERWATER_PROMPTS + C.ABOVE_WATER_PROMPTS)
+            self.eventful, self.dull = enc(C.EVENTFUL_PROMPTS), enc(C.DULL_PROMPTS)
+            self.body, self.clear = enc(C.BODY_PROMPTS), enc(C.CLEAR_PROMPTS)
         self.scale = float(self.model.logit_scale.exp().item()) if hasattr(self.model, "logit_scale") else 100.0
         print(f"  CLIP {model_name} ({pretrained or 'random'}) on {self.device}", file=sys.stderr)
+
+    def encode(self, texts: list[str]) -> np.ndarray:
+        """Words -> [N, D] unit vectors that can be compared with the frames' embeddings."""
+        with GPU, self.torch.no_grad():
+            e = self.model.encode_text(self.tokenise(texts).to(self.device)).float()
+            return (e / e.norm(dim=-1, keepdim=True)).cpu().numpy()
 
     def _prep(self, frames: np.ndarray):
         torch = self.torch
@@ -170,30 +205,40 @@ class ClipScorer:
 
     def score(self, frames: np.ndarray) -> dict:
         torch = self.torch
-        with torch.no_grad():
+        with GPU, torch.no_grad():
             e = self.model.encode_image(self._prep(frames)).float()
             e = e / e.norm(dim=-1, keepdim=True)
             sp, sn, sa = e @ self.pos.T, e @ self.neg.T, e @ self.aes.T
             k = min(3, sp.shape[1])
             semantic = sp.topk(k, dim=1).values.mean(dim=1)
-            probs = torch.softmax(self.scale * torch.cat([sp, sn], dim=1), dim=1)
-            bad = probs[:, sp.shape[1]:].sum(dim=1)
+            probs = torch.softmax(self.scale * torch.cat([sn, sp, e @ self.ordinary.T], dim=1), dim=1)
+            bad = probs[:, :sn.shape[1]].sum(dim=1)
             aesthetic = sa[:, 0] - sa[:, 1]
-        return {"semantic": semantic.cpu().numpy(), "clip_bad": bad.cpu().numpy(),
-                "aesthetic": aesthetic.cpu().numpy(), "embedding": e.half().cpu().numpy()}
+            under = torch.softmax(self.scale * e @ self.water.T, dim=1)[:, :len(C.UNDERWATER_PROMPTS)].sum(dim=1)
+            body = (e @ self.body.T).max(dim=1).values - (e @ self.clear.T).max(dim=1).values
+            lively = (e @ self.eventful.T).topk(2, dim=1).values.mean(dim=1) - (e @ self.dull.T).topk(2, dim=1).values.mean(dim=1)
+            return {"semantic": semantic.cpu().numpy(), "eventful": lively.cpu().numpy(), "body": body.cpu().numpy(), "clip_bad": bad.cpu().numpy(),
+                    "aesthetic": aesthetic.cpu().numpy(), "underwater": under.cpu().numpy(),
+                    "embedding": e.half().cpu().numpy()}
 
 
 # ------------------------------------------------------------------ per clip
 
-def analyse_vision(path: Path, scorer: ClipScorer | None, people=None) -> dict:
+def analyse_vision(path: Path, scorer: ClipScorer | None, people=None, flipped: np.ndarray | None = None, tell=None) -> dict:
     """One decode at FLOW_FPS: optical flow on every frame, metrics and CLIP on every k-th (VISION_FPS).
 
+    flipped: per DT step, whether the camera was upside down; those frames are judged the right way up.
+    tell: called with how many seconds of the clip have been watched.
     -> {'t': times, metric: array, 'embedding': [N, D], 'flow_t': times, 'camera_shake', 'subject_motion'}
     """
     src = proxy_for(path) or path
     k = max(int(round(C.FLOW_FPS / C.VISION_FPS)), 1)
     parts, flows, flow_t, prev, prev_small, idx = [], [], [], None, None, 0
     for times, frames in iter_frames(src, C.VISION_FPS * k, C.VISION_WIDTH, C.CLIP_BATCH * k):
+        if flipped is not None and len(flipped):
+            over = flipped[np.minimum((times / C.DT).astype(int), len(flipped) - 1)]
+            if over.any():
+                frames = np.where(over[:, None, None, None], frames[:, ::-1, ::-1], frames)
         fl, prev_small = flow_pairs(frames, prev_small)
         flows.append(fl)
         flow_t.append(times)
@@ -203,9 +248,13 @@ def analyse_vision(path: Path, scorer: ClipScorer | None, people=None) -> dict:
         m["t"] = times[keep]
         if scorer is not None:
             m.update(scorer.score(frames[keep]))
+        m["covered"] = covered(frames[keep])
+        m["underwater"] = water_colour(frames[keep]) * np.clip((m.get("underwater", 1.0) - .4) / .4, 0, 1)
         if people is not None:
             m.update(people.detect(frames[keep]))
         parts.append(m)
+        if tell:
+            tell(float(times[-1]))
     if not parts:
         return {}
     out = {key: np.concatenate([p[key] for p in parts]) for key in parts[0]}

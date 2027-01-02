@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
+import zipfile
+import zlib
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -12,7 +15,7 @@ import numpy as np
 
 from . import config as C
 from .gpmf import load_telemetry
-from .signals import audio_features, telemetry_features
+from .signals import audio_features, telemetry_features, upside_down
 from .vision import analyse_vision
 
 
@@ -69,6 +72,8 @@ def probe(path: Path) -> tuple[float, datetime, bool, float, str]:
     except Exception:
         created = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).replace(tzinfo=None)
     streams = info.get("streams", [])
+    if not any(s.get("codec_type") == "video" for s in streams):
+        raise ValueError(f"{path.name} has no picture")
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
     fps = 0.0
     for s in streams:
@@ -96,32 +101,56 @@ def cache_path(path: Path, cache_dir: Path, tag: str) -> Path:
     return cache_dir / f"{path.name}_{st.st_size}_{int(st.st_mtime)}_v{C.CACHE_VERSION}_{tag}.npz"
 
 
+def read_cache(path: Path) -> dict | None:
+    """Everything in a cache file, or None if there is none or it was cut short (a full disk, a crash)."""
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            return {k: z[k] for k in z.files}
+    except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile, zlib.error):
+        return None
+
+
+def write_cache(path: Path, **arrays) -> None:
+    """Written beside and then moved into place, so there is never half a file. No room to keep it is no reason to stop."""
+    tmp = path.with_name(f"{path.stem}.{threading.get_ident()}.tmp.npz")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(tmp, **arrays)
+        tmp.replace(path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
 def analyse_clip(path: Path, scorer, cache_dir: Path, tag: str, refresh: bool = False,
-                 vision: bool = True, tagger=None, people=None) -> Clip:
+                 vision: bool = True, tagger=None, people=None, tell=None) -> Clip:
+    """tell: called with the share of the clip that has been heard and watched, 0..1."""
     dur, created, has_audio, fps, device = probe(path)
     clip = Clip(path, dur, created, has_audio, fps, info={"device": device})
     cache = cache_path(path, cache_dir, tag)
 
-    if cache.exists() and not refresh:
-        z = np.load(cache, allow_pickle=False)
+    z = None if refresh else read_cache(cache)
+    if z is not None and "__meta__" in z:
         meta = json.loads(str(z["__meta__"]))
-        clip.feats = {k[2:]: z[k] for k in z.files if k.startswith("f_")}
-        if "emb" in z.files:
+        clip.feats = {k[2:]: z[k] for k in z if k.startswith("f_")}
+        if "emb" in z:
             clip.emb_t, clip.emb = z["emb_t"], z["emb"]
         clip.events, clip.notes = meta["events"], meta["notes"] + ["cached"]
         return clip
 
     n = clip.n
-    tel = load_telemetry(path)
+    try:
+        tel = load_telemetry(path)
+    except Exception:                                    # noqa: BLE001 - odd telemetry is no reason to lose the clip
+        tel = {}
     if not tel:
         clip.notes.append("no GPMF telemetry")
     feats, events = telemetry_features(tel, n)
     if has_audio:
         feats.update(audio_features(path, n))
         if tagger is not None:
-            feats.update(tagger.tag(path, n))
+            feats.update(tagger.tag(path, n, tell and (lambda s: tell(C.HEARING_SHARE * s))))
 
-    vis = analyse_vision(path, scorer, people) if vision else {}
+    vis = analyse_vision(path, scorer, people, upside_down(feats), tell and (lambda s: tell(C.HEARING_SHARE + (1 - C.HEARING_SHARE) * min(s / max(dur, .1), 1.0)))) if vision else {}
     if vis:
         grid = np.arange(n) * C.DT
         for k, v in vis.items():
@@ -135,10 +164,9 @@ def analyse_clip(path: Path, scorer, cache_dir: Path, tag: str, refresh: bool = 
             clip.notes.append(f"vision from proxy {vis['source']}")
     clip.feats, clip.events = feats, events
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
     arrays = {f"f_{k}": v for k, v in feats.items()}
     if clip.emb is not None:
         arrays["emb_t"], arrays["emb"] = clip.emb_t, clip.emb
     meta = json.dumps({"events": events, "notes": clip.notes})
-    np.savez_compressed(cache, __meta__=np.array(meta), **arrays)
+    write_cache(cache, __meta__=np.array(meta), **arrays)
     return clip

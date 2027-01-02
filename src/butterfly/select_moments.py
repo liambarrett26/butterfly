@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+from scipy.ndimage import median_filter
 
 from . import config as C
 from .analyse import Clip
@@ -63,8 +64,45 @@ def _window_emb(c: Clip, s: float, e: float) -> np.ndarray | None:
     return v / (np.linalg.norm(v) + 1e-9)
 
 
+def window_score(c: Clip, lo: int, hi: int) -> float:
+    """Mean score of the steps lo..hi as one cut, 0 if any part is unusable. A face that leaves (or only just
+    enters) makes an awkward cut, however good each frame is."""
+    qmin = float(np.percentile(c.q[lo:hi], 5))
+    if qmin < C.GATES["window_min_q"]:
+        return 0.0
+    s = float(c.score[lo:hi].mean()) * (0.7 + 0.3 * qmin)
+    m = int(round(C.LEAVE_MARGIN_S / C.DT))
+    on = float(_someone(c)[max(lo - m, 0):hi + m].mean())
+    s *= 1 - C.FACE_LEAVES_PENALTY * min(5 * on * (1 - on), 1.0)
+    if "underwater" in c.feats:                              # the lens bobbing in and out of the water
+        wet = c.feats["underwater"][lo:hi]
+        s *= 1 - C.DIP_PENALTY * float(np.clip(np.ptp(np.percentile(wet, [4, 96])) - .3, 0, .4)) / .4
+    return s * (1 - C.DRIFT_PENALTY * float(np.clip((drift(c, lo, hi) - C.DRIFT_LO) / (C.DRIFT_HI - C.DRIFT_LO), 0, 1)))
+
+
+def drift(c: Clip, lo: int, hi: int) -> float:
+    """How different the end of steps lo..hi looks from its start: 1 − cosine of the mean CLIP embeddings of its outer thirds."""
+    if c.emb is None or len(c.emb) < 2:
+        return 0.0
+    i, j = np.searchsorted(c.emb_t, [lo * C.DT - .01, hi * C.DT + .01])
+    v = c.emb[i:j].astype(np.float32)
+    if len(v) < 2:
+        return 0.0
+    k = max(len(v) // 3, 1)
+    a, b = v[:k].sum(0), v[-k:].sum(0)
+    return 1 - float(a @ b) / (float(np.linalg.norm(a) * np.linalg.norm(b)) + 1e-9)
+
+
+def _someone(c: Clip) -> np.ndarray:
+    """Per step: is there a person in the shot? Ignores flicker shorter than about a second."""
+    if "someone" not in c.info:
+        f = c.feats
+        seen = (f["face_area"] > C.FACE_LO) | (f["n_people"] > .5) if "face_area" in f else np.zeros(c.n, bool)
+        c.info["someone"] = median_filter(seen.astype(float), size=int(1.5 / C.DT), mode="nearest")
+    return c.info["someone"]
+
+
 def candidates(c: Clip, L: float) -> list[Pick]:
-    G = C.GATES
     if c.duration <= L:
         starts = [0.0]
         L = c.duration
@@ -73,12 +111,9 @@ def candidates(c: Clip, L: float) -> list[Pick]:
     win = []
     for s in starts:
         lo, hi = int(s / C.DT), max(int((s + L) / C.DT), int(s / C.DT) + 1)
-        qwin = c.q[lo:hi]
-        qmin = float(np.percentile(qwin, 5))
-        if qmin < G["window_min_q"]:
-            continue  # part of this cut is unusable (drop, handling, black…)
-        sc = float(c.score[lo:hi].mean()) * (0.7 + 0.3 * qmin)
-        win.append((sc, s, lo, hi))
+        sc = window_score(c, lo, hi)
+        if sc > 0:                                           # else part of it is unusable (drop, handling, black…)
+            win.append((sc, s, lo, hi))
     win.sort(reverse=True)
 
     kept: list[Pick] = []
@@ -88,6 +123,31 @@ def candidates(c: Clip, L: float) -> list[Pick]:
             if len(kept) >= C.CANDIDATES_PER_CLIP:
                 break
     return kept
+
+
+def spare(clips: list[Clip], L: float, have: list[Pick], want: int, usable: bool = False) -> list[Pick]:
+    """More windows when the good ones don't fill the reel: the least bad of the rest, never overlapping what's there.
+
+    Free fall, black frames and the like stay out as long as anything else is left. usable: only windows that pass the
+    quality gates, so the reel shows more of a good scene rather than something bad.
+    """
+    pool = []
+    for c in (c for c in clips if c.kind == "video" and c.q is not None):
+        d = min(L, c.duration)
+        for s in np.arange(0, max(c.duration - d, 0) + 1e-6, max(C.WINDOW_STRIDE, .5)):
+            lo, hi = int(s / C.DT), max(int((s + d) / C.DT), int(s / C.DT) + 1)
+            if usable and window_score(c, lo, hi) <= 0:
+                continue
+            dropped = float((c.gates["drop"][lo:hi] < .5).mean()) if "drop" in c.gates else 0.0
+            pool.append((float((c.interest[lo:hi] * np.maximum(c.q[lo:hi], .03)).mean()) * (1 - .99 * dropped), float(s), c, lo, hi, d))
+    pool.sort(key=lambda x: -x[0])
+    out: list[Pick] = []
+    for sc, s, c, lo, hi, d in pool:
+        if len(out) >= want:
+            break
+        if all(p.clip is not c or s + d <= p.start + .05 or p.start + p.src_dur <= s + .05 for p in [*have, *out]):
+            out.append(Pick(c, s, d, sc, why(c, lo, hi), _window_emb(c, s, s + d)))
+    return out
 
 
 # ------------------------------------------------------------------ selection
@@ -213,11 +273,18 @@ def plan_slowmo(picks: list[Pick]) -> None:
         p.reasons += f", slow ×{C.SLOWMO_SPEED:g}"
 
 
+def fresh(p: Pick, seen: list) -> float:
+    """1 for a moment no earlier take has shown, less for each take it was in."""
+    near = lambda start, dur: start < p.start + p.dur + 1 and p.start < start + dur + 1
+    return C.SEEN_BEFORE ** min(sum(name == p.clip.path.name and (p.clip.kind == "photo" or near(start, dur)) for name, start, dur in seen), 3)
+
+
 def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVERSITY,
-           photos: str = "auto", slowmo: bool = True) -> list[Pick]:
+           photos: str = "auto", slowmo: bool = True, seen: list = ()) -> list[Pick]:
     """MMR over video windows and photos in one pool -> picks in time order, with planned durations.
 
     photos: "auto" (photos fill at most MAX_PHOTO_SHARE of the cuts), "off", or "only".
+    seen: [(file name, start, seconds)] of moments in earlier takes, which now have to be clearly better to come back.
     """
     L = float(np.median(durations))
     n_seg = len(durations)
@@ -230,6 +297,8 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
     cap = max(2, math.ceil(n_seg / max(len(videos), 1)) + C.PICKS_PER_CLIP_SLACK)   # per video clip
     max_photos = n_seg if photos == "only" else int(C.MAX_PHOTO_SHARE * n_seg)
     top = max(p.score for p in pool) or 1.0
+    floor = C.FILLER_SHARE * float(np.percentile([p.score for p in pool], 80))
+    filler = {id(p) for p in pool if p.score < floor and p.clip.kind == "video"}   # last resort
 
     shot_of = {}                                             # candidate -> (clip, shot index)
     for c in videos:
@@ -238,16 +307,27 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
             mid = p.start + p.dur / 2
             shot_of[id(p)] = (id(c), next((i for i, (a, b) in enumerate(bounds) if a <= mid < b), len(bounds) - 1))
 
+    embs = np.array([p.emb for p in pool if p.emb is not None])
+    alike = (lambda s: s)
+    if len(embs) > 4:                                        # CLIP finds one trip's shots all 0.7–0.9 alike: what counts is
+        sims = (embs @ embs.T)[np.triu_indices(len(embs), 1)]    # being more alike than this footage usually is
+        usual, twins = np.percentile(sims, [30, 98])
+        alike = lambda s: float(np.clip((s - usual) / max(twins - usual, .02), 0, 1))
+
+    worth = {id(p): p.score / top * fresh(p, seen) for p in pool}
+
     chosen: list[Pick] = []
     per_clip: dict[Path, int] = {}
     per_shot: dict[tuple, int] = {}
     shot_cap = 1                                             # one pick per shot, relaxed if the reel can't fill
     n_photos = 0
-    remaining = list(pool)
+    remaining, twins_ok = list(pool), False
     while remaining and len(chosen) < n_seg:
         best, best_val = None, -np.inf
-        blocked = False
+        blocked = blocked_twin = False
         for p in remaining:
+            if id(p) in filler:
+                continue
             if p.clip.kind == "photo":
                 if n_photos >= max_photos:
                     continue
@@ -259,11 +339,23 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
             red = 0.0
             if p.emb is not None:
                 sims = [float(p.emb @ q.emb) for q in chosen if q.emb is not None]
-                red = max(sims) if sims else 0.0
-            val = (1 - diversity) * (p.score / top) - diversity * red
+                red = alike(max(sims)) if sims else 0.0
+            if p.clip.kind == "video":                       # minutes apart is a new scene; seconds apart is the same one
+                near = min((abs(p.start - q.start) for q in chosen if q.clip is p.clip), default=C.SAME_SCENE_S)
+                red = max(red, 1 - near / C.SAME_SCENE_S)
+                if not twins_ok and p.emb is not None and any(q.clip is p.clip and q.emb is not None and float(p.emb @ q.emb) > C.TWINS for q in chosen):
+                    blocked_twin = True
+                    continue
+            val = (1 - diversity) * worth[id(p)] - diversity * red
             if val > best_val:
                 best, best_val = p, val
         if best is None:
+            if filler:
+                filler = set()
+                continue
+            if blocked_twin:
+                twins_ok = True
+                continue
             if blocked:
                 shot_cap += 1
                 continue

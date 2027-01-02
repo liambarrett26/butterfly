@@ -4,12 +4,12 @@
 
 **Local highlight reels from your holiday footage.**
 
-Butterfly turns a folder of clips into a short highlight reel on your own Mac.
-It looks at the frames with on-device vision models and listens to the audio.
-GoPro clips also carry telemetry (motion, orientation, GPS), which Butterfly
-reads too. From all that it picks the best moments and cuts them together,
-optionally on the beat of a song. GoPro and phone videos work today; photos
-are planned.
+Butterfly turns a folder of clips and photos into a short, finished film on
+your own Mac. It looks at the frames with on-device vision models, listens to
+the audio and reads the telemetry in GoPro clips (motion, orientation, GPS).
+It picks the best moments and cuts them to the beat of a soundtrack it writes
+for the reel, with matched colours, level horizons, titles and transitions.
+Then you can change anything in a local editor.
 
 Nothing is uploaded. There's no account, no cloud processing and no Wi-Fi
 offload. You copy the footage over USB-C or from a card reader, and run it.
@@ -31,6 +31,45 @@ doing this locally, and a lot faster.
 Butterfly's first prototype scored moments by raw motion and learned the
 obvious lesson: dropping the camera is not a highlight. The current design is
 built around that.
+
+## The app
+
+```bash
+butterfly-app                     # choose a folder in the window
+butterfly-app ~/Movies/GoPro      # or open one straight away
+butterfly-app --install           # adds Butterfly to ~/Applications (macOS)
+```
+
+It opens in your browser, but runs entirely on this computer: the server only
+answers on `127.0.0.1`, to the window it opened. Open a folder and it makes a
+first edit by itself. After that:
+
+- **Style** changes the cutting, music, colour and transitions together. Pick
+  a length, or ask for another take: new music, and other good moments where
+  there are any. Locked cuts stay.
+- **The timeline is real.** Every cut is as wide as it is long, under the
+  music's sections and beats. Drag to reorder, drag an edge to trim, press
+  Delete to remove. Cut points snap to the beat.
+- **Cut** trims on a filmstrip and sets speed, speed ramps, transition, camera
+  move, framing, level, sound and a caption.
+- **Moments** shows everything good Butterfly found. Hover to play, click to
+  swap one in. Or describe what you remember ("someone jumping in", "the
+  chairlift") and it finds it, using the vision model on your computer.
+- **Photos** finds the best photographs hiding in your videos and saves them at
+  full quality to `Butterfly photos/`, from the sharpest frame nearby.
+- **Gauges** draw speed, height and your route on the reel, from the GoPro's own
+  GPS. Coordinates are never written anywhere.
+- **Music** offers five original soundtracks you can listen to first, or your own song.
+- **Colour** offers six looks over automatic correction.
+- **Format** switches between 16:9, 9:16, 1:1 and 4:5; the crop follows the
+  subject.
+- **Export** writes Full HD or 4K next to your clips, in one or several formats
+  at once, never over an earlier export.
+
+Edits save as you go to `.butterfly/project.json`. Undo is ⌘Z, play is space,
+S splits a cut, P saves the picture as a photo, and the arrow keys step through
+the cuts. Each time Butterfly remakes the reel, the one before is kept under
+**Earlier versions**.
 
 ## How it works
 
@@ -71,11 +110,19 @@ with the camera hitting the sand doesn't make the reel.
  per-clip timelines (cached) → folder-wide normalisation → quality gates × interest
         │
         ▼
- candidate windows → diversity-aware selection (MMR) → chronological order
+ soundtrack (composed, or your song) → beats and sections → cut slots
         │
-        ├── optional beat grid from music (librosa)
         ▼
- ffmpeg (VideoToolbox) → highlights.mp4  +  HTML report explaining every pick
+ candidate windows → diversity-aware selection (MMR) → opener, time order, closer
+        │
+        ▼
+ per cut: horizon, colour correction, subject tracking, speed, transition
+        │
+        ▼
+ project.json ⇄ butterfly-app
+        │
+        ▼
+ compositor → ffmpeg (VideoToolbox) → highlights.mp4  +  HTML report
 ```
 
 ### Signals
@@ -92,7 +139,7 @@ with the camera hitting the sand doesn't make the reel.
 | CLIP aesthetic | "beautiful photo" vs "boring snapshot" | interest |
 | Smooth action | GPS speed + low-passed turning, with shake removed | interest |
 | Audio peaks | loudness above a 5 s rolling median | interest |
-| Water entry | wet-microphone transitions | interest bump |
+| Water entry | wet-microphone transitions | off by default (weight 0): the flag doesn't match the picture |
 | Colourfulness | Hasler–Süsstrunk metric | small interest term |
 | Laughter, cheering, splash | AudioSet classifier (AST, optional `audio` extra) | interest bumps |
 | Wind noise | same classifier | mild gate (at most ×0.7) |
@@ -145,11 +192,17 @@ Face. After that, Butterfly works fully offline.
 butterfly ~/Movies/GoPro --dry-run
 open ~/Movies/GoPro/.butterfly/report/index.html
 
-# 2. Render a 30-second reel
+# 2. Render a 30-second reel, with a soundtrack composed for it
 butterfly ~/Movies/GoPro
 
-# 3. Or cut it to the beat of a song
+# 3. A vertical one, with fast cuts
+butterfly ~/Movies/GoPro --style action --aspect 9:16
+
+# 4. Or cut it to the beat of your own song
 butterfly ~/Movies/GoPro --music ~/Music/track.mp3
+
+# 5. Change anything by hand
+butterfly-app ~/Movies/GoPro
 ```
 
 `python -m butterfly …` and `python reel.py …` (from the repository root)
@@ -171,10 +224,22 @@ faster than decoding 4K HEVC.
 | Flag | Default | What it does |
 |---|---|---|
 | `--length` | 30 | Reel length in seconds |
-| `--seg` | 2.5 | Target seconds per cut |
-| `--music` | — | Song to sync cuts to (every 1/2/4/8 beats) |
+| `--style` | auto | `sunny`, `action`, `cinematic`, `chill`, `calm` or `clean`: cutting, music, colour and transitions together |
+| `--look` | the style's | Colour look: `natural`, `sunny`, `cinematic`, `vivid`, `film` or `mono` |
+| `--vibe` | the style's | Soundtrack to compose: `sunny`, `drive`, `epic`, `chill` or `calm` |
+| `--aspect` | 16:9 | `16:9`, `9:16`, `1:1` or `4:5`; the crop follows the subject |
+| `--title` | folder or month | Opening title; `''` for none |
+| `--take` | 0 | Another take: a different tune and different joins |
+| `--classic` | off | The plain v0.9 edit: hard cuts, no grading, no soundtrack. `--days` uses it too |
+| `--seg` | the style's | Target seconds per cut |
+| `--music` | — | Your own song instead of a composed one |
+| `--gauge` | auto | `off`, `speed` or `full` (speed, height and route), from the GoPro's GPS. `auto` shows speed on fast action reels |
+| `--units` | metric | `metric` or `imperial`, for the gauges |
+| `--lettering` | auto | The title's letters: `modern`, `bold`, `elegant` or `glass` |
+| `--no-logo` | off | End without the glass butterfly |
+| `--no-music` | off | Only the clips' own sound |
 | `--music-start` | 0 | Start offset into the song (s) |
-| `--clip-audio` | 0.25 | Volume of the original audio under the music (0 = mute) |
+| `--clip-audio` | 0.35 | Volume of the original audio under the music (0 = mute) |
 | `--res` | 1080 | Output resolution: 1080 or 2160 |
 | `--diversity` | 0.3 | 0 = pure score, 1 = maximum visual variety |
 | `--no-clip` | off | Classic CV only, no vision model |
@@ -207,8 +272,7 @@ Everything tunable lives in **`src/butterfly/config.py`**:
   turtles", "riding a scooter through jungle".
 - **Quality gates** (`GATES`): if good but bumpy riding footage is rejected,
   raise `shake_ride_speed` or lower `shake_penalty`.
-- **Interest weights** (`INTEREST_WEIGHTS`) balance vision, action, audio and
-  water entries.
+- **Interest weights** (`INTEREST_WEIGHTS`) balance vision, action and audio.
 - **Spread across clips** (`PICKS_PER_CLIP_SLACK`): how many cuts one clip may
   take beyond an even share. Raise it if your best clip deserves more of the
   reel. On a trip where everything looks alike (all turquoise water, say),
@@ -249,13 +313,27 @@ butterfly/
 │   ├── gpmf.py              GPMF telemetry and GPS9 decoding
 │   ├── signals.py           telemetry + audio features on the 0.1 s grid
 │   ├── vision.py            frame sampling, classic CV, CLIP scoring
+│   ├── weights.py           model weights: local first, downloaded once
 │   ├── analyse.py           per-clip orchestration and cache
 │   ├── score.py             normalisation, quality gates, interest
 │   ├── select_moments.py    candidate windows, MMR selection, beat plan
-│   ├── render.py            ffmpeg cutting, concat, music mix
+│   ├── soundtrack.py        composes original music; finds the beats in a song
+│   ├── director.py          turns scored footage into an edit: slots, order, framing, joins
+│   ├── project.py           the edit itself (project.json)
+│   ├── looks.py             automatic colour correction and looks
+│   ├── journey.py           GPS: speed, height, route, and the gauges that show them
+│   ├── search.py            find moments by describing them
+│   ├── stills.py            the best photographs in the videos
+│   ├── logo.py              the closing mark: LB becomes a glass butterfly
+│   ├── engine.py            the compositor: speed, transitions, titles, sound mix
+│   ├── proxies.py           small copies of 4K clips, for quick previews
+│   ├── app.py, web/         `butterfly-app`: the local editor
+│   ├── render.py            the plain v0.9 render (`--classic`, `--days`)
+│   ├── colour.py            one colour format for every cut: HDR to SDR, range, photo profiles
 │   └── report.py            HTML report and timelines
 ├── tests/
-│   └── run_synthetic.py     synthetic regression suite
+│   ├── run_synthetic.py     synthetic regression suite
+│   └── studio_checks.py     its checks for the soundtrack, director, compositor and app
 ├── docs/design/             design proposals for upcoming milestones
 ├── reel.py                  compatibility shim for `python reel.py …`
 ├── pyproject.toml
@@ -297,8 +375,7 @@ branch and one pull request.
 ### Working with Claude Code
 
 `CLAUDE.md` is loaded automatically by Claude Code. It records the
-architecture, data conventions, verified facts about HERO13 telemetry (and the
-quirks of the `telemetrik` parser), and the prioritised task list. A good way
+architecture, data conventions, verified facts about HERO13 telemetry, and the prioritised task list. A good way
 to work is one roadmap item per session: *"Work on 0.3: verify on real
 footage."*
 
@@ -312,7 +389,7 @@ done. Fixes and tuning in between are patch releases.
 
 ### Verified
 
-Tested end-to-end on synthetic clips with injected telemetry (80 / 80 checks
+Tested end-to-end on synthetic clips with injected telemetry (165 / 165 checks
 passing, also in CI):
 
 | Situation | Expected | Result |
@@ -337,6 +414,8 @@ passing, also in CI):
 | Shots (scene change at 10 s) | two shots; one pick per shot; relaxed to fill the reel | ✓ |
 | Faces (simulated detector) | a face in view raises interest there only | ✓ |
 | Audio events (simulated tagger) | laughter raises interest there only; wind gates at most ×0.7 | ✓ |
+| Soundtracks, director, compositor, app | exact length, cuts on beats, no moment twice, right source frame at any speed, closed to other sites, footage untouched | ✓ |
+| Mixed colour formats (SDR limited / full range / untagged, HLG, PQ, photo) | same colours in every cut, whichever comes first | ✓ |
 | Slow motion (120 fps clip) | half speed from half the source, slot length kept, 30 fps untouched | ✓ |
 | Smart in/out points | a cut moves off a quality dip, onto a motion onset, never overlapping | ✓ |
 | Bursts, Live Photos, clocks, duplicates | burst → best shot; Live Photo `.MOV` not a clip; offset applied; photo of a picked video moment dropped | ✓ |
@@ -363,6 +442,8 @@ Everything below works on synthetic tests, but hasn't met real footage yet:
 - **Audio events:** laughter, cheering and splash on real audio (the trip had
   none; wind and speech were measured).
 - **Slow motion:** on real ≥ 100 fps clips.
+- **HDR video:** HLG and PQ are converted to normal colour in the reel, but
+  only synthetic HDR clips have been tried.
 - **Faces beyond selfies:** groups, and small faces far away (detection runs
   on 320 px analysis frames).
 - **The learned ranker** trained on reviewed labels (the 22 GoPro labels were
@@ -438,11 +519,11 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
 
 ### Later
 - [ ] Multi-camera: align two cameras by time or GPS and cut between angles
-- [ ] Vertical (9:16) reels
-- [ ] Music by default: your own song or set of songs (`--music FILE|DIR`), or
-  a bundled library of free tracks chosen by vibe. A download script and
-  manifest are tracked in git; the tracks themselves aren't. Low priority:
-  which tracks to bundle is still to be explored
+- [x] Vertical (9:16) reels
+- [x] Music by default: a soundtrack composed for each reel, so there are no
+  tracks to bundle or license
+- [x] An editor: preview, timeline, swap, trim, export
+- [ ] The styled edit for `--days` (it still uses the plain render)
 
 ## Known limitations
 
@@ -454,11 +535,66 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
 - HyperSmooth stabilises the picture, so gyro shake over-states visible shake.
   That's why the handling gate also requires blur, a big orientation change, or
   low speed.
-- The telemetry parser (`telemetrik`) returns raw bytes for some HERO13 streams
-  and mislabels camera temperature. Butterfly works around both.
+- Telemetry needs the GoPro's own file. HERO5 and later record motion, and most
+  record GPS when it's switched on. Older cameras, and copies re-saved by another
+  program, have none, so gauges aren't offered for them.
 
 ## Changelog
 
+- **Unreleased**
+  - The app: `butterfly-app` opens a local editor with a live preview, a real
+    timeline, a gallery of moments to swap in, undo, and export.
+  - Styled reels by default: `--style`, `--look`, `--vibe`, `--aspect`,
+    `--title`, `--take`. The old plain edit is `--classic`.
+  - Original soundtracks, composed on your computer to the reel's exact length.
+    Cuts land on the beat and follow the music's sections.
+  - Every reel ends on the LB butterfly, in clear glass that bends the closing
+    shot behind it. The last shot lingers to make room. `--no-logo` skips it.
+  - Quick previews: only the cuts an edit touches are repainted, and 4K clips get
+    small working copies in `.butterfly/proxies` (exports read the originals).
+  - Gauges for speed, height and route. Telemetry has its own reader now: HERO5
+    to HERO7 clips used to give none at all, and speeds from before the HERO11
+    read as almost zero.
+  - Search your footage by describing it, and a photo finder.
+  - Glass titles, split, earlier versions, several export formats at once, and a
+    redesigned app.
+  - Real use: damaged files are left out and named, missing clips are marked, a
+    folder of photos makes a reel, choices made by hand survive a new take, locked
+    cuts stay exactly as they were, and edits say whether they are saved.
+  - Nothing chosen by hand is lost: changes made while a new take is being cut are
+    carried onto it, an edit that can't be read is set aside first, and a damaged
+    cache is simply made again. The CLI refuses to write over one of your clips.
+  - Reels never replay footage. When there are fewer good moments than the length
+    asked for, the reel is shorter and says so, with a button to fill it anyway.
+  - 4K exports take about half the time, and so does choosing and framing cuts.
+    Sound is tagged in a fifth of the time, by not padding each window with silence.
+  - Snow comes out white with blue shade, and looks stop crushing shadows in
+    contrasty clips. The closing mark holds its edge on bright snow.
+  - Moments where something happens beat people standing around (`EVENTFUL_PROMPTS`),
+    and shots with something dark over the lens are never picked.
+  - Tall reels keep small, distant people in view.
+  - The bonus for entering water is off: GoPro's wet-microphone flag was on for dry
+    shots from a boat and off for clips filmed under water.
+  - Work runs side by side: three clips are analysed at once (the models take turns
+    on the GPU), and on bigger processors the reel is painted in several stretches.
+  - A new compositor: whips, zooms, flashes, light leaks and fades, speed
+    ramps, captions, titles, subject-following crops, and levelled horizons.
+  - Automatic colour correction, with reds restored underwater, and six looks.
+  - Better picks: ordinary scenes are no longer mistaken for unusable ones, close-ups
+    of bodies and covered lenses are, near-identical shots are spread out, and a
+    weak filler is the last resort. Upside-down clips are turned first.
+  - Model weights load from this computer once downloaded, without asking the network.
+  - Fixed: reel colours. Every cut is now converted to the same format (BT.709,
+    limited range) before joining. HDR (HLG, PQ) video is tone-mapped instead of
+    looking grey, photos no longer look washed out next to GoPro clips, and the
+    first cut no longer changes how later ones look. Photos with a Display P3
+    profile (iPhones) are converted to sRGB. The analysis and the report's
+    thumbnails still see HDR clips unconverted.
+  - Tuning: underwater footage with something to see is no longer gated as
+    murk. The negative prompt "a murky underwater view with nothing in it" also
+    matched a manatee in green water and a clear seabed, so it's now "empty
+    murky water", and "a large animal swimming underwater" joins the positive
+    prompts. `CACHE_VERSION` is now 22, so the first run re-analyses everything.
 - **0.9.0** (2026-10-14): Personalisation.
   - Trip presets: `--preset beach|snow|city|bike` adds prompts for that kind of
     trip and tunes weights and gates (`config.PRESETS`). On the mangrove trip,
@@ -586,9 +722,8 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
 
 ## Acknowledgements
 
-- [`telemetrik`](https://github.com/kmatzen/telemetrik) for GPMF parsing, and
-  GoPro's open [`gpmf-parser`](https://github.com/gopro/gpmf-parser)
-  documentation.
+- GoPro's open [`gpmf-parser`](https://github.com/gopro/gpmf-parser)
+  documentation, which the telemetry reader follows.
 - [OpenCLIP](https://github.com/mlfoundations/open_clip) for the vision models.
 - [librosa](https://librosa.org) for beat tracking, and [FFmpeg](https://ffmpeg.org).
 

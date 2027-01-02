@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.ndimage import maximum_filter1d
 
 from . import config as C
 from .analyse import Clip
@@ -49,6 +50,36 @@ def _people_parts(f: dict, n: int) -> dict:
             "people": np.clip(f["n_people"][:n] / 3, 0, 1)}
 
 
+def _standard(clips: list[Clip]) -> float:
+    """How far (≤ 0) to lower the picture-quality limits for footage that is plain throughout."""
+    b = [c.feats["beauty"][c.feats["underwater"] < .5] if "underwater" in c.feats else c.feats["beauty"] for c in clips if "beauty" in c.feats]
+    b = np.concatenate(b or [np.zeros(0)])
+    return float(np.clip(np.median(b) - G["ugly_usual"], -G["ugly_shift"], 0)) if len(b) else 0.0
+
+
+def _looks_gates(f: dict, n: int, shift: float = 0.0) -> dict:
+    """Gates from what the picture shows: a poor picture, a hazy lens, someone's body close up."""
+    out, under = {}, _ramp(f["underwater"][:n], .3, .7) if "underwater" in f else np.zeros(n)
+    if "beauty" in f:
+        ugly = 1 - _ramp(f["beauty"][:n], G["ugly_lo"] + shift, G["ugly_hi"] + shift)
+        out["ugly"] = 1 - (1 - G["ugly_floor"]) * ugly * (1 - under)
+    if "smudge" in f:
+        out["smudge"] = 1 - G["smudge_penalty"] * _ramp(f["smudge"][:n], .5, .95) * (1 - under)
+    if "body" in f:
+        near = maximum_filter1d(f["body"][:n], 2 * int(G["body_around"] / C.DT) + 1, mode="nearest")
+        out["body"] = 1 - _ramp(near, G["body_lo"], G["body_hi"])
+    return out
+
+
+def _beauty(f: dict, n: int, fallback: np.ndarray) -> np.ndarray:
+    """Aesthetic interest: Apple's picture-quality score where there is one, else CLIP's. It can't judge underwater
+    pictures (all score low), so those get a middling value."""
+    if "beauty" not in f:
+        return fallback
+    under = _ramp(f["underwater"][:n], .3, .7) if "underwater" in f else 0.0
+    return 1.5 * (_ramp(f["beauty"][:n], C.BEAUTY_LO, C.BEAUTY_HI) * (1 - under) + .4 * under)
+
+
 def _weigh(c: Clip, raw: dict, W: dict) -> dict:
     """Keep the unweighted parts (ranker features) and return the weighted ones."""
     c.raw = raw
@@ -72,6 +103,7 @@ def _compute_photos(photos: list[Clip], W: dict) -> None:
         return
     P = C.PHOTO
     norm = {k: _folder_norm(photos, k) for k in ("semantic", "aesthetic", "colour")}
+    standard = _standard(photos)
     mid = float(np.median([c.feats["sharpness"][0] for c in photos]))
     for c in photos:
         f, z = c.feats, np.zeros(1)
@@ -83,10 +115,11 @@ def _compute_photos(photos: list[Clip], W: dict) -> None:
         }
         if "clip_bad" in f:
             gates["clip_bad"] = 1 - (1 - G["clip_bad_floor"]) * _ramp(f["clip_bad"], G["clip_bad_start"], G["clip_bad_full"])
+        gates.update(_looks_gates(f, 1, standard))
         q = np.ones(1)
         for g in gates.values():
             q = q * g
-        parts = _weigh(c, {**{k: get(k) for k in ("semantic", "aesthetic", "colour")}, **_people_parts(f, 1)}, W)
+        parts = _weigh(c, {"semantic": get("semantic"), "aesthetic": _beauty(f, 1, get("aesthetic")), "colour": get("colour"), **_people_parts(f, 1)}, W)
         c.gates, c.parts, c.q = gates, parts, q
         c.interest = sum(parts.values()) + 0.05
         c.score = c.interest * q
@@ -95,13 +128,14 @@ def _compute_photos(photos: list[Clip], W: dict) -> None:
 def _compute_videos(clips: list[Clip], W: dict) -> None:
     if not clips:
         return
-    norm = {k: _folder_norm(clips, k) for k in ("semantic", "aesthetic", "colour", "speed", "turn", "audio_peak", "shake")}
+    norm = {k: _folder_norm(clips, k) for k in ("semantic", "eventful", "aesthetic", "colour", "speed", "turn", "audio_peak", "shake")}
     norm["subject_motion"] = _folder_norm(clips, "subject_motion", steady=True)
 
     sharp_all = np.concatenate([c.feats["sharpness"] for c in clips if "sharpness" in c.feats] or [np.zeros(0)])
     blur_thr = np.percentile(sharp_all, G["blur_pct"]) if sharp_all.size else None
     sharp_mid = np.percentile(sharp_all, 50) if sharp_all.size else None
 
+    standard = _standard(clips)
     for c in clips:
         n, f = c.n, c.feats
         t = np.arange(n) * C.DT
@@ -137,8 +171,19 @@ def _compute_videos(clips: list[Clip], W: dict) -> None:
         if "luma" in f:
             gates["dark"] = G["dark_penalty"] + (1 - G["dark_penalty"]) * _ramp(f["luma"][:n], G["dark_luma"] - 10, G["dark_luma"] + 10)
             gates["blown"] = 1 - (1 - G["clipped_penalty"]) * _ramp(f["blown"][:n], G["clipped_frac"], G["clipped_frac"] + 0.2)
+        if "covered" in f:                                       # against the clip's usual: a night scene is always half black
+            gates["covered"] = 1 - G["covered_penalty"] * _ramp(f["covered"][:n] - np.median(f["covered"][:n]), G["covered_lo"], G["covered_hi"])
         if "clip_bad" in f:
-            gates["clip_bad"] = 1 - (1 - G["clip_bad_floor"]) * _ramp(f["clip_bad"][:n], G["clip_bad_start"], G["clip_bad_full"])
+            under = _ramp(f["underwater"][:n], .3, .7) if "underwater" in f else 0.0
+            bad = np.maximum(_ramp(f["clip_bad"][:n], G["clip_bad_start"], G["clip_bad_full"]),
+                             under * _ramp(f["clip_bad"][:n], G["empty_start"], G["empty_full"]))
+            gates["clip_bad"] = 1 - (1 - G["clip_bad_floor"]) * bad
+        gates.update(_looks_gates(f, n, standard))
+        if "grav_x" in f:
+            a = np.abs(np.degrees(np.arctan2(f["grav_x"][:n], f["grav_y"][:n])))
+            lean = np.minimum(a, 180 - a) * (np.hypot(f["grav_x"][:n], f["grav_y"][:n]) > .6)
+            under = _ramp(f["underwater"][:n], .3, .7) if "underwater" in f else 0.0
+            gates["tilt"] = 1 - G["tilt_penalty"] * _ramp(lean, G["tilt_lo"], G["tilt_hi"]) * (1 - under)
         if "ev_wind" in f:
             gates["wind"] = 1 - G["wind_penalty"] * _ramp(f["ev_wind"][:n], G["wind_lo"], G["wind_hi"])
         edge = np.ones(n)
@@ -152,7 +197,8 @@ def _compute_videos(clips: list[Clip], W: dict) -> None:
         # ---------------------------------------------------------- interest
         parts = _weigh(c, {
             "semantic": get("semantic"),
-            "aesthetic": get("aesthetic"),
+            "eventful": get("eventful"),
+            "aesthetic": _beauty(f, n, get("aesthetic")),
             "colour": get("colour"),
             # motion only counts when it's smooth, intentional motion
             "action": (get("speed") + 0.5 * get("turn")) * (1 - np.clip(shaky, 0, 1)),

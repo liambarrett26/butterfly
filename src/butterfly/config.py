@@ -1,14 +1,17 @@
 """All tunable settings live here."""
 
 DT = 0.1                 # analysis timeline resolution (s)
-CACHE_VERSION = 10        # bump to invalidate cached analyses
+CACHE_VERSION = 22        # bump to invalidate cached analyses
 OUTPUT_DIR = ".butterfly"  # Butterfly's folder inside the footage folder: cache/ and report/
 PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HEIC needs the photos extra
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
 
+ANALYSE_TOGETHER = 3     # clips analysed side by side
+HEARING_SHARE = 0.25     # how much of the time a clip takes goes into its sound, for the progress bar
+
 # ---------------------------------------------------------------- vision
 VISION_FPS = 2.0         # frames per second sampled for vision
-VISION_WIDTH = 320       # decode width for vision frames
+VISION_WIDTH = 480       # decode width for vision frames (Apple's picture score turns erratic below this)
 FLOW_FPS = 6.0           # frames per second for optical flow; a multiple of VISION_FPS (one decode serves both)
 FLOW_WIDTH = 160         # optical-flow frame width (px); motion is reported in frame-widths per second
 FLOW_PAN_S = 1.0         # s; camera motion smoother than this is a deliberate pan or ride, not shake
@@ -21,6 +24,7 @@ POSITIVE_PROMPTS = [
     "a person jumping into the water",
     "snorkeling underwater with colorful fish",
     "a turtle swimming underwater",
+    "a large animal swimming underwater",   # manatee, ray, shark… also when the water is murky
     "surfing a wave",
     "a stunning view of turquoise sea",
     "a beautiful beach with palm trees",
@@ -38,6 +42,27 @@ POSITIVE_PROMPTS = [
     "an exciting action sports moment",
     "wildlife in nature",
     "ancient ruins in the jungle",
+    "a cyclist doing a jump or a wheelie",
+    "a street musician performing",
+    "a lively market full of people",
+    "a city skyline lit up at night",
+]
+
+# Ordinary scenes: nothing wrong with them, nothing special. Without these, a street or a plate of food only resembles
+# the unusable footage below.
+ORDINARY_PROMPTS = [
+    "people walking along a city street",
+    "buildings and shops in a town",
+    "a road through the countryside",
+    "a person preparing food",
+    "a plate of food on a table",
+    "people sitting and talking",
+    "a crowd watching an event",
+    "the inside of a room",
+    "a car or a bus in traffic",
+    "a portrait of a person",
+    "an animal or a pet at home",
+    "a tunnel or a bridge",
 ]
 
 # What unusable footage looks like (feeds the quality gate, not interest).
@@ -51,8 +76,26 @@ NEGATIVE_PROMPTS = [
     "a finger or hand covering the camera lens",
     "water droplets on the camera lens",
     "a plain overexposed white image",
-    "a murky underwater view with nothing in it",
+    "empty murky water",   # not "…underwater view…": that also matched animals and a clear seabed
 ]
+
+# Something happening, against nothing much: both are usable footage, so this only steers interest
+EVENTFUL_PROMPTS = ["an exciting moment of action", "a person in the middle of a sport at speed", "someone jumping or doing a trick",
+                    "friends laughing together", "a person in front of a beautiful view", "a breathtaking landscape", "a performer entertaining a crowd"]
+DULL_PROMPTS = ["people standing around waiting", "people queuing", "someone standing still with their back to the camera",
+                "an empty scene with nothing happening", "the ground in front of the camera", "someone looking down at their equipment",
+                "a view from a parked or stopped vehicle"]
+
+# Which cuts need underwater colour correction
+UNDERWATER_PROMPTS = ["an underwater photo", "underwater scene with murky green water", "a photo taken by a diver below the surface",
+                      "fish swimming underwater", "the sandy bottom of the sea seen underwater"]
+ABOVE_WATER_PROMPTS = ["a photo of the sky and trees", "a photo of a person on a boat", "people swimming with heads above water",
+                       "a photo on land", "a river with trees on its bank", "the surface of the sea under a blue sky", "a selfie outdoors"]
+
+# A camera left running close to someone's body: never in a reel, whatever else the shot has going for it
+BODY_PROMPTS = ["a close-up of a person's torso or legs", "a close-up of body skin"]
+CLEAR_PROMPTS = ["a clear photo of a scene with nothing blocking the view", "a person preparing food with their hands",
+                 "a close-up portrait of a face", "people at a market"]
 
 AESTHETIC_POS = "a beautiful, well composed award-winning travel photograph"
 AESTHETIC_NEG = "a boring, badly framed photo of nothing in particular"
@@ -69,11 +112,19 @@ AUDIO_EVENTS = {         # feature ev_<group> = max probability over these Audio
     "speech": ["Speech"],
 }
 EVENT_LO, EVENT_HI = 0.1, 0.5
+BEAUTY_LO, BEAUTY_HI = 0.30, 0.65   # Apple's picture-quality score: where "aesthetic" interest starts and is full
 FACE_LO, FACE_HI = 0.002, 0.03  # largest face as a share of the frame: a selfie face is ~0.05   # event probability where interest starts / is full (absolute: events are rare)
+
+FACE_LEAVES_PENALTY = 0.7    # a cut whose person leaves (or has yet to arrive) loses up to this share of its score
+
+LEAVE_MARGIN_S = 1.0     # …counting this much either side: nobody wants to see them halfway out of frame
+DRIFT_LO, DRIFT_HI = 0.13, 0.22   # a cut that ends on something else than it began with (1 − CLIP cosine of its first and
+DRIFT_PENALTY = 0.8      # last thirds): a pan off the subject, a dunk, something in the way. Good cuts measured 0.03–0.12
 
 # ---------------------------------------------------------------- interest weights
 INTEREST_WEIGHTS = {
     "semantic": 1.0,     # CLIP similarity to POSITIVE_PROMPTS
+    "eventful": 0.6,     # closer to EVENTFUL_PROMPTS than to DULL_PROMPTS (chosen on labelled web clips: dull picks 24% -> 19-21%)
     "aesthetic": 0.6,    # CLIP beautiful-vs-boring
     "action": 0.8,       # smooth speed + turns (never shake)
     "audio": 0.4,        # loudness peaks above rolling baseline
@@ -88,7 +139,8 @@ INTEREST_WEIGHTS = {
     # off: on real footage it mostly measures parallax, water and things fixed to the camera (a
     # boat's bow, legs), so it rewarded a boat ride over people floating. Revisit with v0.7 people detection.
     "subject": 0.0,
-    "water": 0.8,        # entering water (wet mic transition), absolute bump
+    "water": 0.0,        # entering water, from GoPro's wet-microphone flag. Off: the flag is on for dry shots from a boat and
+                         # off for clips filmed under water
 }
 
 # ---------------------------------------------------------------- learned ranker (butterfly-train)
@@ -120,9 +172,26 @@ GATES = {
     "dark_penalty": 0.15,
     "clipped_frac": 0.4,      # fraction of blown-out pixels above = overexposed
     "clipped_penalty": 0.5,
+    "covered_lo": 0.38,       # something black in front of the lens: share of the picture, above the clip's usual, where it starts to
+    "covered_hi": 0.55,       # count (shadows, dark rock and sea stay below this) and where the shot is never used
+    "covered_penalty": 0.9,
     "clip_bad_start": 0.45,   # CLIP negative-prompt prob where penalty starts...
     "clip_bad_full": 0.85,    # ...and where it hits the floor below
     "clip_bad_floor": 0.2,
+    "empty_start": 0.28,      # the same underwater, where it mostly means empty water, which is never worth a cut
+    "empty_full": 0.45,
+    "ugly_lo": -0.2,          # Apple's picture-quality score (-1..1): at or below this a shot is unusable above water…
+    "ugly_hi": 0.25,          # …and from here up it isn't penalised (underwater everything scores low, so it isn't used there)
+    "ugly_usual": 0.40,       # a folder whose middling shot scores below this (old phone, dull light) is judged by its own
+    "ugly_shift": 0.6,        # standards, moving both limits down by the difference, at most this far
+    "ugly_floor": 0.15,
+    "smudge_penalty": 0.45,   # max reduction for haze and flare across the picture (wet or sunlit lens)
+    "body_lo": -0.030,        # CLIP: closer to BODY_PROMPTS than to CLEAR_PROMPTS by this much starts to count…
+    "body_hi": -0.015,        # …and by this much the shot is never used
+    "body_around": 1.0,       # s either side of such a shot that count as well
+    "tilt_lo": 14.0,          # degrees of tilt left alone by the gate (levelling fixes these)…
+    "tilt_hi": 40.0,          # …up to clearly lying on its side
+    "tilt_penalty": 0.7,
     "edge_s": 0.8,            # first/last seconds of each clip (button presses)
     "edge_penalty": 0.3,
     "window_min_q": 0.3,      # reject a candidate cut if any moment is below this
@@ -152,6 +221,12 @@ SLOWMO_MIN_FPS = 100     # clips shot at this frame rate or faster can play slow
 SLOWMO_SPEED = 0.5       # …at this speed (0.5 = half; atempo needs >= 0.5)…
 SLOWMO_MAX_CUTS = 2      # …for at most this many of the reel's best cuts
 
+LEVEL_MIN_DEG = 1.0      # horizon levelling: cuts that never tilt more than this are left alone…
+LEVEL_MAX_DEG = 12.0     # …at most this much is corrected (more would crop too far)…
+LEVEL_OFF_DEG = (25.0, 45.0)   # …and it fades out over these tilts: those are deliberate, or a tumble
+LEVEL_SMOOTH_S = 0.35    # how closely the correction follows the camera
+LEVEL_SIGN = 1.0         # direction that levels the picture for GoPro's GRAV axes
+
 TITLE_DIM = 0.45         # day title cards: brightness of the blurred background frame
 
 # ---------------------------------------------------------------- render
@@ -159,10 +234,22 @@ FILL_ASPECT_TOL = 0.02   # items whose display aspect is off the reel's (16:9) b
 FILL_BLUR = 4.0          # …sit on a blurred copy of themselves: gblur sigma (px) at 1/8 output resolution
 FILL_DIM = 0.7           # brightness multiplier for that blurred background, so the item stands out
 
+# HDR shown as SDR: light level in nits -> share of SDR white. Measured from macOS's own conversion of iPhone clips.
+HDR_CURVE = ((5, .0125), (10, .024), (20, .044), (40, .078), (80, .139), (120, .191), (200, .287), (300, .398),
+             (450, .53), (650, .705), (900, .88), (1000, 1.0))
+
 # ---------------------------------------------------------------- selection
+DIP_PENALTY = 0.6        # a cut in which the lens goes in or out of the water scores this much less
+TWINS = 0.965            # two cuts from one clip with CLIP embeddings this alike show the same picture: a last resort
+SAME_SCENE_S = 20.0      # two cuts from one clip closer than this look alike, whatever CLIP says (fades out with distance)
+SHOT_MARGIN_S = 0.4      # keep this far from a hard cut inside a clip (its time is only known to half a second)
+WORTH_KEEPING = 0.6      # a pick squeezed by its neighbours to below this share of its score gives way to another moment
 DIVERSITY = 0.3          # MMR weight on novelty (0 = pure score, 1 = pure variety)
+SEEN_BEFORE = 0.85                 # what a moment is worth in the next take, for each take it was already in
+STEP_BACK_MOST = 0.55              # how small a cropped picture may get to fit everyone in (the share of the frame it still fills)
 WINDOW_STRIDE = 0.5      # s between candidate window starts
 CANDIDATES_PER_CLIP = 8
+FILLER_SHARE = 0.55      # shots scoring below this share of the good ones (80th percentile) only fill what would stay empty
 INOUT_SHIFT_S = 0.5      # smart in/out: a cut may move up to this far (s) once its length is final…
 INOUT_Q_STEP = 0.05      # …first to raise its 5th-percentile q (compared in steps of this size)…
 ONSET_WINDOW_S = 0.5     # …then to start where activity (frame change, else loudness) rises over this window…
