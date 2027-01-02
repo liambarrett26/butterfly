@@ -237,7 +237,7 @@ async function versions() {
   const list = await api("/api/versions"), d = $("dlg");
   d.replaceChildren(el("h2", {textContent: "Earlier versions"}), hint(list.length ? "Every time Butterfly remakes the reel, the one before is kept here." : "Nothing yet. When you change style or try another take, the reel you had is kept here."),
     el("div", {className: "vers"}, ...list.map(v => el("button", {onclick: attempt(async () => { d.close(); undo.push(clone(P)); redo = []; await api("/api/restore", {name: v.name}); localRev = -1; tick(); })},
-      el("img", {src: thumb(v, v.start + 1, 160), alt: ""}), el("span", {}, el("b", {textContent: `${v.style} · ${mmss(v.length)} · ${v.aspect}`}), el("small", {textContent: ago(v.at)}))))),
+      el("i", {}, ...v.shots.map(c => el("img", {src: thumb(c, c.start + .5, 160), alt: ""}))), el("span", {}, el("b", {textContent: `${v.style} · ${mmss(v.length)} · ${v.aspect}`}), el("small", {textContent: ago(v.at)}))))),
     el("div", {className: "btns"}, el("button", {textContent: "Close", onclick: () => d.close()})));
   d.showModal();
 }

@@ -273,6 +273,12 @@ def plan_slowmo(picks: list[Pick]) -> None:
         p.reasons += f", slow ×{C.SLOWMO_SPEED:g}"
 
 
+def fresh(p: Pick, seen: list) -> float:
+    """1 for a moment no earlier take has shown, less for each take it was in."""
+    near = lambda start, dur: start < p.start + p.dur + 1 and p.start < start + dur + 1
+    return C.SEEN_BEFORE ** min(sum(name == p.clip.path.name and (p.clip.kind == "photo" or near(start, dur)) for name, start, dur in seen), 3)
+
+
 def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVERSITY,
            photos: str = "auto", slowmo: bool = True, seen: list = ()) -> list[Pick]:
     """MMR over video windows and photos in one pool -> picks in time order, with planned durations.
@@ -308,10 +314,7 @@ def select(clips: list[Clip], durations: list[float], diversity: float = C.DIVER
         usual, twins = np.percentile(sims, [30, 98])
         alike = lambda s: float(np.clip((s - usual) / max(twins - usual, .02), 0, 1))
 
-    def fresh(p: Pick) -> float:
-        times = sum(name == p.clip.path.name and (p.clip.kind == "photo" or start < p.start + p.dur + 1 and p.start < start + dur + 1) for name, start, dur in seen)
-        return C.SEEN_BEFORE ** min(times, 3)
-    worth = {id(p): p.score / top * fresh(p) for p in pool}
+    worth = {id(p): p.score / top * fresh(p, seen) for p in pool}
 
     chosen: list[Pick] = []
     per_clip: dict[Path, int] = {}

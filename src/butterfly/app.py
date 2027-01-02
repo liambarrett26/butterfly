@@ -304,9 +304,10 @@ class Studio:
         for f in sorted((self.folder / C.OUTPUT_DIR / "versions").glob("*.json"), reverse=True) if self.folder else []:
             try:
                 p = Project.load(f)
-                c = p.cuts[0]
+                n = len(p.cuts)
+                shots = [p.cuts[i] for i in sorted({0, n // 4, n // 2, 3 * n // 4})]      # takes of one style may open alike
                 out.append({"name": f.stem, "at": int(f.stem) / 1000, "style": STYLES[p.style]["label"], "aspect": p.aspect, "length": round(p.total, 1),
-                            "cuts": len(p.cuts), "title": p.title, "source": c.source, "start": c.start})
+                            "cuts": len(p.cuts), "title": p.title, "shots": [{"source": c.source, "start": c.start} for c in shots]})
             except (ValueError, TypeError, KeyError, IndexError, OSError):
                 continue
         return out

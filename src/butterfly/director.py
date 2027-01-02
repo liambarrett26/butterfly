@@ -30,7 +30,7 @@ from .engine import camera, info_of, light, matrix, placement, source_span, sour
 from .looks import correct, measure
 from .project import LETTERING, STYLES, Cut, Project
 from .score import why
-from .select_moments import Pick, candidates, moment, photo_candidate, select, shots, spare, window_score
+from .select_moments import Pick, candidates, fresh, moment, photo_candidate, select, shots, spare, window_score
 
 TDUR = {"cut": 0.0, "fade": .55, "dip": .9, "flash": .4, "whip": .4, "whip_up": .4, "zoom": .45, "slide": .45, "leak": .8}
 LINGER_S = 3.9
@@ -474,16 +474,16 @@ def _calm(c: Clip, start: float, span: float, chip: bool = True) -> float:
     return (1 - .9 * float(np.clip((jump - 10) / 12, 0, 1))) * (1 - .5 * float(np.clip((restless - 12) / 14, 0, 1)))
 
 
-def order(picks: list, linger: float = 0.0, clips: list[Clip] = ()) -> list:
+def order(picks: list, linger: float = 0.0, clips: list[Clip] = (), seen: list = ()) -> list:
     """Time order, except a striking opener and a beautiful, steady shot to end on.
 
     linger: how long the closing shot has to last, in seconds. clips: where to look for one if it isn't among the picks;
-    it then takes the place of the weakest pick."""
+    it then takes the place of the weakest pick. seen: moments of earlier takes, so that another take opens and ends differently."""
     picks = sorted(picks, key=lambda p: (moment(p), p.clip.path.name))
     if len(picks) < 5:
         return picks
     top = max(p.score for p in picks) or 1
-    look = lambda p: p.score / top + .55 * _quality(p, "aesthetic") + .35 * _quality(p, "colour") + .2 * _quality(p, "semantic")
+    look = lambda p: (p.score / top + .55 * _quality(p, "aesthetic") + .35 * _quality(p, "colour") + .2 * _quality(p, "semantic")) * fresh(p, seen) ** 2
     videos = [p for p in picks if p.clip.kind == "video"] or picks
     opener = max(videos, key=look)
     rest = [p for p in picks if p is not opener]
@@ -502,12 +502,12 @@ def order(picks: list, linger: float = 0.0, clips: list[Clip] = ()) -> list:
     worth = lambda e: 2 * e[0] + look(e[1]) - .5 * _quality(e[1], "action") + .25 * _quality(e[1], "faces") + .5 * late(e[1]) - .6 * wet(e[1])
     ends = sorted(ends, key=worth, reverse=True)
     if linger and ends[0][0]:
-        seen, left = [], ends[:8]                                  # best first; a look at the frames can only lower a shot's worth,
+        looked, left = [], ends[:8]                                  # best first; a look at the frames can only lower a shot's worth,
         with ThreadPoolExecutor(3) as ex:                          # so stop once nothing left can beat the best one seen
-            while left and (not seen or worth(left[0]) > max(map(worth, seen))):
+            while left and (not looked or worth(left[0]) > max(map(worth, looked))):
                 now, left = left[:3], left[3:]
-                seen += [(s * k, x) for (s, x), k in zip(now, ex.map(lambda e: _calm(e[1].clip, e[1].start, linger, e is now[0]), now))]
-        ends = sorted(seen, key=worth, reverse=True)
+                looked += [(s * k, x) for (s, x), k in zip(now, ex.map(lambda e: _calm(e[1].clip, e[1].start, linger, e is now[0]), now))]
+        ends = sorted(looked, key=worth, reverse=True)
     close = ends[0][1]
     if not any(close is p for p in rest):
         rest = [p for p in rest if clear(close, [p])] if sum(not clear(close, [p]) for p in rest) else \
@@ -609,7 +609,7 @@ def make(clips: list[Clip], folder: Path, *, length: float = 30.0, style: str = 
     p.asked = float(wish) if p.length < .9 * wish else 0.0
     if p.music["mode"] == "original":
         p.music["bpm"] = float(mus.bpm)                            # later edits by hand keep this tempo
-    picks = order(picks[: len(slots)], slots[-1]["dur"], clips)
+    picks = order(picks[: len(slots)], slots[-1]["dur"], clips, seen)
 
     locked = [copy.deepcopy(c) for c in (keep.cuts if keep else []) if c.locked]     # never touch the edit they come from
     by_name = {c.path.name: c for c in clips}
