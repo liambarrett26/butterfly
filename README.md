@@ -138,7 +138,7 @@ with the camera hitting the sand doesn't make the reel.
 | CLIP aesthetic | "beautiful photo" vs "boring snapshot" | interest |
 | Smooth action | GPS speed + low-passed turning, with shake removed | interest |
 | Audio peaks | loudness above a 5 s rolling median | interest |
-| Water entry | wet-microphone transitions | interest bump |
+| Water entry | wet-microphone transitions | off by default (weight 0): the flag doesn't match the picture |
 | Colourfulness | Hasler–Süsstrunk metric | small interest term |
 | Laughter, cheering, splash | AudioSet classifier (AST, optional `audio` extra) | interest bumps |
 | Wind noise | same classifier | mild gate (at most ×0.7) |
@@ -271,8 +271,7 @@ Everything tunable lives in **`src/butterfly/config.py`**:
   turtles", "riding a scooter through jungle".
 - **Quality gates** (`GATES`): if good but bumpy riding footage is rejected,
   raise `shake_ride_speed` or lower `shake_penalty`.
-- **Interest weights** (`INTEREST_WEIGHTS`) balance vision, action, audio and
-  water entries.
+- **Interest weights** (`INTEREST_WEIGHTS`) balance vision, action and audio.
 - **Spread across clips** (`PICKS_PER_CLIP_SLACK`): how many cuts one clip may
   take beyond an even share. Raise it if your best clip deserves more of the
   reel. On a trip where everything looks alike (all turquoise water, say),
@@ -557,13 +556,21 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
     read as almost zero.
   - Search your footage by describing it, and a photo finder.
   - Glass titles, split, earlier versions, several export formats at once, and a
-    redesigned app. `CACHE_VERSION` is 19.
+    redesigned app.
   - Real use: damaged files are left out and named, missing clips are marked, a
     folder of photos makes a reel, choices made by hand survive a new take, locked
     cuts stay exactly as they were, and edits say whether they are saved.
   - Reels never replay footage. When there are fewer good moments than the length
     asked for, the reel is shorter and says so, with a button to fill it anyway.
   - 4K exports take about half the time, and so does choosing and framing cuts.
+    Sound is tagged in a fifth of the time, by not padding each window with silence.
+  - Snow comes out white with blue shade, and looks stop crushing shadows in
+    contrasty clips. The closing mark holds its edge on bright snow.
+  - Moments where something happens beat people standing around (`EVENTFUL_PROMPTS`),
+    and shots with something dark over the lens are never picked.
+  - Tall reels keep small, distant people in view.
+  - The bonus for entering water is off: GoPro's wet-microphone flag was on for dry
+    shots from a boat and off for clips filmed under water.
   - Work runs side by side: three clips are analysed at once (the models take turns
     on the GPU), and on bigger processors the reel is painted in several stretches.
   - A new compositor: whips, zooms, flashes, light leaks and fades, speed
@@ -583,7 +590,7 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
     murk. The negative prompt "a murky underwater view with nothing in it" also
     matched a manatee in green water and a clear seabed, so it's now "empty
     murky water", and "a large animal swimming underwater" joins the positive
-    prompts. `CACHE_VERSION` is 17, so the first run re-analyses everything.
+    prompts. `CACHE_VERSION` is now 22, so the first run re-analyses everything.
 - **0.9.0** (2026-10-14): Personalisation.
   - Trip presets: `--preset beach|snow|city|bike` adds prompts for that kind of
     trip and tunes weights and gates (`config.PRESETS`). On the mangrove trip,
