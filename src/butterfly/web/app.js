@@ -77,7 +77,9 @@ function change(f, {group} = {}) {
   f(P);
   if (JSON.stringify(before) === JSON.stringify(P)) return;
   if (!group || change.group !== group) undo.push(before);
-  change.group = group;
+  const back = group && JSON.stringify(undo.at(-1)) === JSON.stringify(P);      // typed and taken back: nothing to undo
+  if (back) undo.pop();
+  change.group = back ? null : group;
   clearTimeout(change.timer);
   change.timer = setTimeout(() => change.group = null, 900);
   if (undo.length > 100) undo.shift();
@@ -638,7 +640,7 @@ $("export").onclick = () => {
   const d = $("dlg"), shapes = new Set([P.aspect]);
   let res = 1080;
   const names = {"16:9": "TV, YouTube", "9:16": "Reels, TikTok", "1:1": "Square", "4:5": "Instagram"};
-  const go = el("button", {className: "primary", textContent: "Export", onclick: () => { d.close(); keepExport({at: Date.now(), n: state.finished}); attempt(async () => { try { if (sending) await deliver(); await api("/api/export", {res, aspects: opt.aspects.filter(a => shapes.has(a))}); } catch (e) { keepExport(null); throw e; } tick(); })(); }});
+  const go = el("button", {className: "primary", textContent: "Export", onclick: () => { d.close(); keepExport({at: Date.now(), n: state.finished}); tell("progress", {share: 0}); attempt(async () => { try { if (sending) await deliver(); await api("/api/export", {res, aspects: opt.aspects.filter(a => shapes.has(a))}); } catch (e) { keepExport(null); tell("progress", {share: -1}); throw e; } tick(); })(); }});
   const size = el("p", {className: "hint"});
   const say = () => { const n = shapes.size, mb = total() * (res > 1080 ? 55 : 18) / 8 * n; go.disabled = !n; go.textContent = n > 1 ? `Export ${n} videos` : "Export"; size.textContent = `${mmss(total())}${n > 1 ? " each" : ""}, roughly ${Math.max(Math.round(mb / 5) * 5, 5)} MB${n > 1 ? " in all" : ""}. Saved next to your clips.`; };
   const quality = [[1080, "Full HD"], [2160, "4K"]], c = selected() || P.cuts[0];
@@ -649,7 +651,7 @@ $("export").onclick = () => {
         el("i", {style: {width: w * k + "px", height: h * k + "px", backgroundImage: `url("${lookOf(c, P.look)}")`}}), el("b", {textContent: a}), el("span", {textContent: names[a]})); })),
     el("div", {className: "row", style: {marginTop: "16px"}}, el("label", {textContent: "Quality"}), el("div", {className: "seg", style: {width: "180px"}}, ...quality.map(([v, t]) => el("button", {textContent: t, "aria-pressed": v === res, onclick: e => { res = v; for (const x of e.currentTarget.parentNode.children) x.setAttribute("aria-pressed", x === e.currentTarget); say(); }})))),
     size, el("div", {className: "btns end"}, el("button", {textContent: "Cancel", onclick: () => d.close()}), go));
-  say(); d.showModal();
+  say(); d.showModal(); go.focus();                        // not the first shape, which would look chosen
 };
 function finished(files) {
   const d = $("dlg"), v = el("video", {src: "/exported.mp4?i=0&v=" + Date.now(), controls: true, playsInline: true});
@@ -753,7 +755,7 @@ async function tick() {
     if (exporting && j.kind !== "export" && !state.queued.includes("export") && Date.now() - exporting.at > 600) {
       const done = state.finished > exporting.n;
       keepExport(null);
-      if (done) finished(state.exports);
+      if (done) finished(state.exports); else tell("progress", {share: -1});
     }
     if (state.draft >= 0 && state.draft !== shownDraft && P) {
       const at = video.currentTime, playing = !video.paused;
