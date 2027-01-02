@@ -959,8 +959,9 @@ def main() -> None:
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        st.cancel.set()
         print("\nStopped.")
+    finally:
+        st.cancel.set()                                  # Python waits for its helpers, and they stop at this
 
 
 if __name__ == "__main__":

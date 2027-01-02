@@ -159,10 +159,24 @@ def flow_checks() -> dict:
         together = {c.path.name: c for c in cli.analyse_folder(DATA, [c.path for c in clips], None, "together", True, True)}
     same = all(c.events == together[c.path.name].events and all(np.array_equal(v, together[c.path.name].feats[k], equal_nan=True) for k, v in c.feats.items())
                for c in clips)
+    shares, heard, batch = [], FakeTagger(), C.CLIP_BATCH
+    C.CLIP_BATCH = 8                                        # 4 s at a time, so a short clip takes several goes
+    alone = analyse.analyse_clip(DATA / "GX010063.MP4", None, DATA / ".cache", "tell", refresh=True, tagger=heard, tell=shares.append)
+    C.CLIP_BATCH = batch
+
+    def stop(share):
+        raise InterruptedError("stopped")
+    try:
+        analyse.analyse_clip(DATA / "GX010063.MP4", None, DATA / ".cache", "stopped", refresh=True, tagger=heard, tell=stop)
+        stops = False
+    except InterruptedError:
+        stops = not analyse.cache_path(DATA / "GX010063.MP4", DATA / ".cache", "stopped").exists()
     compute(clips)
     mid = lambda a: float(a[10:-10].mean())                 # skip the first and last second
     return {
         "clips analysed side by side give the same numbers": same,
+        "progress moves while one clip is being watched": alone.duration > 5 and len(set(shares)) > 2 and shares == sorted(shares) and .9 < shares[-1] <= 1,
+        "a clip being watched can be stopped, and isn't saved half done": stops,
         "moving subject outscores a camera pan": mid(obj.feats["subject_motion"]) > 5 * mid(pan.feats["subject_motion"]) + 0.05,
         "smooth pan is not shake (no gyro)": mid(pan.gates["handling"]) > 0.9,
         "static camera is not shake (no gyro)": mid(obj.gates["handling"]) > 0.9,
@@ -535,7 +549,7 @@ def slowmo_checks() -> dict:
 class FakeTagger:
     """Stands in for the AST audio tagger: laughter at 15-17 s, wind noise at 2-6 s."""
 
-    def tag(self, path: Path, n: int) -> dict:
+    def tag(self, path: Path, n: int, tell=None) -> dict:
         t = np.arange(n) * 0.1
         z = np.zeros(n)
         return {"ev_laughter": np.where((t >= 15) & (t < 17), 0.8, 0.0), "ev_wind": np.where((t >= 2) & (t < 6), 0.9, 0.0),

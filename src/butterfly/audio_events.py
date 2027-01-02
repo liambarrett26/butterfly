@@ -48,8 +48,9 @@ class AudioTagger:
         emb.position_embeddings = torch.nn.Parameter(torch.cat([at[:, :2], grid.reshape(1, rows * cols, -1)], 1), requires_grad=False)
         self.fe.max_length = frames
 
-    def probabilities(self, x: np.ndarray) -> tuple[np.ndarray, dict]:
-        """Mono float32 audio at SR -> (window centre times, {group: max class probability per window})."""
+    def probabilities(self, x: np.ndarray, tell=None) -> tuple[np.ndarray, dict]:
+        """Mono float32 audio at SR -> (window centre times, {group: max class probability per window}).
+        tell: called with the share that has been heard, 0..1."""
         win, hop = int(C.AUDIO_TAG_WIN_S * SR), int(C.AUDIO_TAG_HOP_S * SR)
         starts = list(range(0, max(len(x) - win, 0) + 1, hop))
         probs = []
@@ -59,11 +60,13 @@ class AudioTagger:
             with GPU, self.torch.no_grad():
                 logits = self.model(**{k: v.to(self.device) for k, v in inp.items()}).logits
                 probs.append(self.torch.sigmoid(logits).cpu().numpy())
+            if tell:
+                tell(min((i + 16) / len(starts), 1.0))
         p = np.concatenate(probs) if probs else np.zeros((0, 1))
         t = (np.array(starts) + win / 2) / SR
         return t, {g: (p[:, ids].max(axis=1) if len(p) and ids else np.zeros(len(t))) for g, ids in self.groups.items()}
 
-    def tag(self, path: Path, n: int) -> dict:
+    def tag(self, path: Path, n: int, tell=None) -> dict:
         """-> {group: probability array on the DT grid} for the clip's audio ({} if it can't be read)."""
         try:
             pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", str(SR),
@@ -73,7 +76,7 @@ class AudioTagger:
         x = np.frombuffer(pcm, np.float32)
         if len(x) < SR // 2:
             return {}
-        t, groups = self.probabilities(x)
+        t, groups = self.probabilities(x, tell)
         grid = np.arange(n) * C.DT
         return {f"ev_{g}": np.interp(grid, t, v) for g, v in groups.items()}
 

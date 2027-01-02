@@ -7,6 +7,7 @@ PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HE
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
 
 ANALYSE_TOGETHER = 3     # clips analysed side by side
+HEARING_SHARE = 0.25     # how much of the time a clip takes goes into its sound, for the progress bar
 
 # ---------------------------------------------------------------- vision
 VISION_FPS = 2.0         # frames per second sampled for vision

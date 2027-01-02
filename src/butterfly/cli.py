@@ -13,8 +13,9 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import config as C
@@ -69,18 +70,39 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
 
     def watch(f: Path):
         t0 = time.time()
-        return analyse_clip(f, scorer, folder / C.OUTPUT_DIR / "cache", tag, refresh, vision=vision, tagger=tagger, people=people), time.time() - t0
+        return analyse_clip(f, scorer, folder / C.OUTPUT_DIR / "cache", tag, refresh, vision=vision, tagger=tagger, people=people,
+                            tell=lambda share: step(f, share)), time.time() - t0
+
+    size = {f: max(f.stat().st_size, 1) for f in files}            # a long clip takes longer, so it counts for more
+    watched, stopped = dict.fromkeys(files, 0.0), threading.Event()
+
+    def step(f: Path, share: float):
+        if stopped.is_set():
+            raise InterruptedError("stopped")
+        watched[f] = share
+
+    def so_far() -> float:
+        return sum(size[f] * s for f, s in watched.items()) / max(sum(size.values()), 1) * len(files) / max(total, 1)
 
     # side by side: while one clip is on the GPU, others decode. The longest first, so none is left running alone at the end
     bad: list[tuple[Path, Exception]] = []
     with ThreadPoolExecutor(C.ANALYSE_TOGETHER) as ex:
-        jobs = {ex.submit(watch, f): f for f in sorted(files, key=lambda f: -f.stat().st_size)}
+        jobs = {ex.submit(watch, f): f for f in sorted(files, key=lambda f: -size[f])}
         try:
             left = list(jobs.values())
             tell(0, f"Watching {left[0].name}" if left else "")
-            for i, job in enumerate(as_completed(jobs), 1):
+            waiting, ready, i = set(jobs), [], 0
+            while waiting or ready:
+                if not ready:
+                    done, waiting = wait(waiting, timeout=.5, return_when=FIRST_COMPLETED)
+                    ready = list(done)
+                    if not ready:
+                        tell(so_far(), f"Watching {left[0].name}")
+                        continue
+                job, i = ready.pop(), i + 1
                 f = jobs[job]
                 left.remove(f)
+                watched[f] = 1.0
                 try:
                     c, took = job.result()
                 except Exception as e:  # noqa: BLE001      # damaged, or still being copied
@@ -89,7 +111,7 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
                     continue
                 if seen:
                     seen(f.name)
-                tell(i / max(total, 1), f"Watching {left[0].name}" if left else "")
+                tell(so_far(), f"Watching {left[0].name}" if left else "")
                 if c.duration < 1.0:
                     continue
                 clips.append(c)
@@ -97,6 +119,7 @@ def analyse_folder(folder: Path, files: list[Path], scorer, tag: str, refresh: b
                 extra += c.notes
                 print(f"  [{i}/{len(files)}] {f.name} {c.duration:6.1f}s  {took:5.1f}s  {'; '.join(extra)}")
         except BaseException:
+            stopped.set()                                          # the clips being watched stop too
             ex.shutdown(wait=False, cancel_futures=True)
             raise
     stills, unread = [], []

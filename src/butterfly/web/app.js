@@ -349,9 +349,9 @@ const PANES = {
     if (found) list = found.list;
     return [
       opt.search ? el("form", {className: "find", role: "search", onsubmit: e => { e.preventDefault(); seek(e.target.q.value); }}, icon("search"),
-        el("input", {name: "q", value: found ? found.q : "", placeholder: "Describe a moment: someone jumping in", "aria-label": "Search your footage", autocomplete: "off"}),
+        el("input", {name: "q", value: found?.q || "", placeholder: "Describe a moment: someone jumping in", "aria-label": "Search your footage", autocomplete: "off"}),
         found ? el("button", {type: "button", textContent: "Clear", onclick: () => { found = null; drawPane(); }}) : null) : null,
-      found ? hint(!list.length ? `Nothing here looks like “${found.q}”.` : list[0].close === false ? `Nothing here clearly shows “${found.q}”. These come nearest.` : `Best matches for “${found.q}”, closest first.`) : null,
+      found?.q === "" ? hint(list.length ? "Moments that look like the one you chose, closest first." : "Nothing else looks like the one you chose.") : found ? hint(!list.length ? `Nothing here looks like “${found.q}”.` : list[0].close === false ? `Nothing here clearly shows “${found.q}”. These come nearest.` : `Best matches for “${found.q}”, closest first.`) : null,
       hint(c ? `Click to swap it in for cut ${P.cuts.indexOf(c) + 1}. Use + to add it after.` : "Click a moment to add it."),
       found ? null : el("div", {className: "row"}, el("select", {"aria-label": "Show", onchange: e => { filter = e.target.value; drawPane(); }}, ...Object.entries({all: "All clips", unused: "Not in the reel", video: "Videos", photo: "Photos"}).map(([k, t]) => el("option", {value: k, textContent: t, selected: k === filter}))),
         el("button", {textContent: sortBest ? "Best first" : "By time", onclick: () => { sortBest = !sortBest; drawPane(); }})),
@@ -377,7 +377,7 @@ const PANES = {
     if (!shots.length) return [hint("No clip here holds still enough for a good photograph.")];
     return [
       hint("The best photographs hiding in your videos. Each is saved at full quality from the sharpest frame, levelled and balanced."),
-      el("div", {className: "btns"}, el("button", {className: "primary", textContent: picked.size ? `Save ${picked.size} ${picked.size === 1 ? "photo" : "photos"}` : "Save all", onclick: e => keepShots(e.currentTarget, picked.size ? shots.filter((_, i) => picked.has(i)) : shots)}),
+      el("div", {className: "btns"}, el("button", {className: "primary", textContent: picked.size ? `Save ${picked.size} ${picked.size === 1 ? "photo" : "photos"}` : `Save all ${shots.length}`, onclick: e => keepShots(e.currentTarget, picked.size ? shots.filter((_, i) => picked.has(i)) : shots)}),
         picked.size ? el("button", {textContent: "Clear", onclick: () => { picked.clear(); drawPane(); }}) : null),
       el("div", {className: "grid"}, ...shots.map((m, i) => el("button", {className: "mom" + (picked.has(i) ? " used" : ""), "aria-pressed": picked.has(i), "aria-label": `Photo from ${m.source} at ${mmss(m.t)}`, onclick: () => { picked.has(i) ? picked.delete(i) : picked.add(i); drawPane(); }},
         el("img", {loading: "lazy", alt: "", src: thumb(m, m.t, 480)}), el("span", {className: "tag", textContent: picked.has(i) ? "Chosen" : mmss(m.t)})))),
@@ -394,14 +394,14 @@ const keepShots = attempt(async (b, list) => {
     picked.clear();
   } finally { drawPane(); }
 });
-let sortBest = false, found = null;
+let sortBest = true, found = null;
 const seek = attempt(async q => {
   q = q.trim();
   if (!q) { found = null; drawPane(); return; }
   found = {q, list: await api("/api/search?q=" + encodeURIComponent(q))};
   drawPane();
 });
-const alike = attempt(async c => { found = {q: "this moment", list: (await api(`/api/search?source=${encodeURIComponent(c.source)}&t=${(c.start + spanOf(c) / 2).toFixed(2)}`)).filter(m => m.source !== c.source || Math.abs(m.start - c.start) > 1)}; tab = "moments"; render(); });
+const alike = attempt(async c => { found = {q: "", list: (await api(`/api/search?source=${encodeURIComponent(c.source)}&t=${(c.start + spanOf(c) / 2).toFixed(2)}`)).filter(m => m.source !== c.source || Math.abs(m.start - c.start) > 1)}; tab = "moments"; render(); });
 function film(c, i, length) {
   const n = 9, span = Math.min(spanOf(c), length), box = el("div", {className: "film"}, ...Array.from({length: n}, (_, k) => el("i", {style: {backgroundImage: `url("${thumb(c, (k + .5) / n * length, 160)}")`}})));
   const win = el("div", {className: "win", style: {left: 100 * c.start / length + "%", width: 100 * span / length + "%"}});
@@ -486,7 +486,10 @@ $("ruler").addEventListener("pointerdown", e => {
 });
 const play = () => video.paused ? video.play().catch(() => {}) : video.pause();
 $("play").onclick = play; video.onclick = play;
-video.onplay = video.onpause = () => { $("play").replaceChildren(icon(video.paused ? "play" : "pause")); $("bigplay").classList.toggle("on", video.paused && video.currentTime < .05); if (!video.paused) sampler.pause(); $("play").setAttribute("aria-label", video.paused ? "Play" : "Pause"); };
+const bigPlay = () => $("bigplay").classList.toggle("on", video.paused && video.currentTime < .05);      // only at the start
+video.onplay = video.onpause = () => { $("play").replaceChildren(icon(video.paused ? "play" : "pause")); bigPlay(); if (!video.paused) sampler.pause(); $("play").setAttribute("aria-label", video.paused ? "Play" : "Pause"); };
+video.onended = () => { video.currentTime = 0; drawHead(); };      // back to the title, not a black picture
+video.addEventListener("seeked", bigPlay);
 $("bigplay").onclick = play;
 for (const [id, ic] of Object.entries({play: "play", bigplay: "play", undo: "undo", redo: "redo", full: "full", keys: "keys", split: "split", still: "still"})) $(id).replaceChildren(icon(ic));
 function splitHere() {
@@ -571,7 +574,7 @@ $("export").onclick = () => {
   const names = {"16:9": "YouTube and TV", "9:16": "Reels, Shorts, TikTok", "1:1": "Square posts", "4:5": "Instagram feed"};
   const go = el("button", {className: "primary big", textContent: "Export", onclick: () => { d.close(); keepExport({at: Date.now(), n: state.finished}); attempt(async () => { try { if (sending) await deliver(); await api("/api/export", {res, aspects: opt.aspects.filter(a => shapes.has(a))}); } catch (e) { keepExport(null); throw e; } tick(); })(); }});
   const size = el("p", {className: "hint"});
-  const say = () => { const n = shapes.size, mb = total() * (res > 1080 ? 55 : 18) / 8 * n; go.disabled = !n; go.textContent = n > 1 ? `Export ${n} videos` : "Export"; size.textContent = `${mmss(total())} each, roughly ${Math.max(Math.round(mb / 5) * 5, 5)} MB in all. Saved next to your clips.`; };
+  const say = () => { const n = shapes.size, mb = total() * (res > 1080 ? 55 : 18) / 8 * n; go.disabled = !n; go.textContent = n > 1 ? `Export ${n} videos` : "Export"; size.textContent = `${mmss(total())}${n > 1 ? " each" : ""}, roughly ${Math.max(Math.round(mb / 5) * 5, 5)} MB${n > 1 ? " in all" : ""}. Saved next to your clips.`; };
   const pick = (k, label, sub, on, press) => el("button", {className: "opt", "aria-pressed": on, onclick: e => press(e.currentTarget)}, el("b", {textContent: label}), el("span", {textContent: sub}));
   const quality = [[1080, "Full HD", "Quick to share"], [2160, "4K", "Best on big screens"]];
   d.replaceChildren(el("h2", {textContent: "Export"}), h3("Formats"),
@@ -617,9 +620,11 @@ async function home() {
   show("home");
 }
 const timeLeft = j => {                                    // while the clips are watched, once the pace is clear
-  if (j.kind !== "open" || !timeLeft.from || timeLeft.from.folder !== state.folder || j.share < timeLeft.from.share) { timeLeft.from = {folder: state.folder, share: j.share, at: Date.now()}; return ""; }
-  const spent = (Date.now() - timeLeft.from.at) / 1000, gone = j.share - timeLeft.from.share, left = spent / gone * (1 - j.share);
-  return spent < 8 || gone < .05 || left < 20 ? "" : left < 75 ? ", about a minute left" : `, about ${Math.round(left / 60)} minutes left`.replace("about 1 minutes", "about a minute");
+  const was = timeLeft.seen || [], now = Date.now(), last = was[was.length - 1];
+  if (j.kind !== "open" || timeLeft.folder !== state.folder || (last && j.share < last.share)) { timeLeft.seen = j.kind === "open" ? [{share: j.share, at: now}] : []; timeLeft.folder = state.folder; return ""; }
+  timeLeft.seen = [...was, {share: j.share, at: now}].filter(x => now - x.at < 75e3);      // the recent pace: clips it knows already fly by
+  const from = timeLeft.seen.find(x => x.share > 0) || last, spent = (now - from.at) / 1000, left = spent / (j.share - from.share) * (1 - j.share);
+  return spent < 12 || j.share - from.share < .01 || left < 20 ? "" : left < 90 ? ", about a minute left" : `, about ${Math.round(left / 60)} minutes left`;
 };
 const show = id => { for (const x of ["home", "busy", "editor"]) $(x).hidden = x !== id; $("projbar").hidden = id !== "editor"; if (id === "editor" && P) { drawLane(); drawWave(); } };
 

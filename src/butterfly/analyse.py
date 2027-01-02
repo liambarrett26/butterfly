@@ -122,7 +122,8 @@ def write_cache(path: Path, **arrays) -> None:
 
 
 def analyse_clip(path: Path, scorer, cache_dir: Path, tag: str, refresh: bool = False,
-                 vision: bool = True, tagger=None, people=None) -> Clip:
+                 vision: bool = True, tagger=None, people=None, tell=None) -> Clip:
+    """tell: called with the share of the clip that has been heard and watched, 0..1."""
     dur, created, has_audio, fps, device = probe(path)
     clip = Clip(path, dur, created, has_audio, fps, info={"device": device})
     cache = cache_path(path, cache_dir, tag)
@@ -147,9 +148,9 @@ def analyse_clip(path: Path, scorer, cache_dir: Path, tag: str, refresh: bool = 
     if has_audio:
         feats.update(audio_features(path, n))
         if tagger is not None:
-            feats.update(tagger.tag(path, n))
+            feats.update(tagger.tag(path, n, tell and (lambda s: tell(C.HEARING_SHARE * s))))
 
-    vis = analyse_vision(path, scorer, people, upside_down(feats)) if vision else {}
+    vis = analyse_vision(path, scorer, people, upside_down(feats), tell and (lambda s: tell(C.HEARING_SHARE + (1 - C.HEARING_SHARE) * min(s / max(dur, .1), 1.0)))) if vision else {}
     if vis:
         grid = np.arange(n) * C.DT
         for k, v in vis.items():
