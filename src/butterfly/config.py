@@ -1,7 +1,7 @@
 """All tunable settings live here."""
 
 DT = 0.1                 # analysis timeline resolution (s)
-CACHE_VERSION = 20        # bump to invalidate cached analyses
+CACHE_VERSION = 21        # bump to invalidate cached analyses
 OUTPUT_DIR = ".butterfly"  # Butterfly's folder inside the footage folder: cache/ and report/
 PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HEIC needs the photos extra
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
@@ -78,6 +78,13 @@ NEGATIVE_PROMPTS = [
     "empty murky water",   # not "…underwater view…": that also matched animals and a clear seabed
 ]
 
+# Something happening, against nothing much: both are usable footage, so this only steers interest
+EVENTFUL_PROMPTS = ["an exciting moment of action", "a person in the middle of a sport at speed", "someone jumping or doing a trick",
+                    "friends laughing together", "a person in front of a beautiful view", "a breathtaking landscape", "a performer entertaining a crowd"]
+DULL_PROMPTS = ["people standing around waiting", "people queuing", "someone standing still with their back to the camera",
+                "an empty scene with nothing happening", "the ground in front of the camera", "someone looking down at their equipment",
+                "a view from a parked or stopped vehicle"]
+
 # Which cuts need underwater colour correction
 UNDERWATER_PROMPTS = ["an underwater photo", "underwater scene with murky green water", "a photo taken by a diver below the surface",
                       "fish swimming underwater", "the sandy bottom of the sea seen underwater"]
@@ -116,6 +123,7 @@ DRIFT_PENALTY = 0.8      # last thirds): a pan off the subject, a dunk, somethin
 # ---------------------------------------------------------------- interest weights
 INTEREST_WEIGHTS = {
     "semantic": 1.0,     # CLIP similarity to POSITIVE_PROMPTS
+    "eventful": 0.6,     # closer to EVENTFUL_PROMPTS than to DULL_PROMPTS (chosen on labelled web clips: dull picks 24% -> 19-21%)
     "aesthetic": 0.6,    # CLIP beautiful-vs-boring
     "action": 0.8,       # smooth speed + turns (never shake)
     "audio": 0.4,        # loudness peaks above rolling baseline

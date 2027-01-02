@@ -146,6 +146,12 @@ def engine_checks(tmp: Path) -> dict:
     gray = np.random.default_rng(0).uniform(.3, .7, (4, 40, 40, 3)).astype(np.float32)
     blue = np.clip(gray * [.35, 1.0, 1.1], 0, 1)
     cast = looks.correct(blue, looks.measure((blue * 255).astype(np.uint8), 1.0)).mean((0, 1, 2))
+    from datetime import datetime
+    from butterfly import score as scoring
+    from butterfly.analyse import Clip
+    walk = Clip(Path("a.mp4"), 20.0, datetime(2026, 1, 1), False, 30.0, feats={"semantic": np.full(200, .2), "eventful": np.r_[np.full(100, -.02), np.full(100, .05)]})
+    scoring.compute([walk])
+    ok["score: something happening beats standing around"] = walk.score[120:180].mean() > 1.5 * walk.score[20:80].mean()
     ok["looks: underwater blue cast is reduced"] = cast[0] / cast[2] > 1.25 * (.35 / 1.1)
     hill = np.empty((1, 90, 160, 3))
     hill[:] = [.52, .53, .55]                                    # snow the way a camera meters it: grey

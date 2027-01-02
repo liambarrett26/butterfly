@@ -128,7 +128,7 @@ def _compute_photos(photos: list[Clip], W: dict) -> None:
 def _compute_videos(clips: list[Clip], W: dict) -> None:
     if not clips:
         return
-    norm = {k: _folder_norm(clips, k) for k in ("semantic", "aesthetic", "colour", "speed", "turn", "audio_peak", "shake")}
+    norm = {k: _folder_norm(clips, k) for k in ("semantic", "eventful", "aesthetic", "colour", "speed", "turn", "audio_peak", "shake")}
     norm["subject_motion"] = _folder_norm(clips, "subject_motion", steady=True)
 
     sharp_all = np.concatenate([c.feats["sharpness"] for c in clips if "sharpness" in c.feats] or [np.zeros(0)])
@@ -195,6 +195,7 @@ def _compute_videos(clips: list[Clip], W: dict) -> None:
         # ---------------------------------------------------------- interest
         parts = _weigh(c, {
             "semantic": get("semantic"),
+            "eventful": get("eventful"),
             "aesthetic": _beauty(f, n, get("aesthetic")),
             "colour": get("colour"),
             # motion only counts when it's smooth, intentional motion
