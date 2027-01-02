@@ -836,6 +836,8 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
         fade_n = int(min(.6 if logo_n else 1.0, total / FPS / 6) * FPS) if p.ending else 0
 
         dials = journey.readings(p, folder, starts, total, FPS, total - logo_n - 8 if logo_n else total)
+        if dials:
+            dials["high"] = any(c.text for c in p.cuts)               # captions run along the bottom
 
         def compose(n, i, img, other, prog):
             c = p.cuts[i]
@@ -953,7 +955,7 @@ def render_project(p: Project, out: Path, res: int = 1080, progress=None, draft:
             mark = (total - lo, logo_n) if logo_n and hi > total - logo_n else None
             return repr((str(folder), w, h, p.look, p.look_amount, p.auto_colour, font, half[i], [starts[j] - lo for j in shown], hi - lo, cuts, files, over, end, mark,
                          [round(float(k), 4) for k in kicks[lo:hi]],
-                         (p.gauge, p.units, dials["top"], dials["seen"][lo:hi].round(3).tobytes(), dials["speed"][lo:hi].round(3).tobytes()) if dials is not None else None))
+                         (p.gauge, p.units, dials["high"], dials["top"], dials["seen"][lo:hi].round(3).tobytes(), dials["speed"][lo:hi].round(3).tobytes()) if dials is not None else None))
 
         try:
             if pieces:

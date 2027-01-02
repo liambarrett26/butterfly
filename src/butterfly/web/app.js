@@ -611,6 +611,9 @@ async function home() {
     el("i", r.cover ? {style: {backgroundImage: `url("/cover?i=${r.i}&v=${Math.round(r.at)}")`}} : {className: "none"}), el("b", {textContent: r.title || r.name}),
     el("span", {textContent: r.at ? [r.name !== r.title ? r.name : "", r.style, mmss(r.length), ago(r.at)].filter(Boolean).join(" · ") : "No reel yet"}))));
   $("recent").replaceChildren(...(cards.length ? [el("h2", {textContent: "Your reels"}), el("div", {className: "reels"}, ...cards)] : []));
+  const near = state.inside || [];                         // a camera card keeps its clips in folders inside folders
+  $("inside").hidden = !near.length;
+  $("inside").replaceChildren(el("span", {textContent: "Videos found in"}), ...near.map(f => el("button", {textContent: f.split("/").pop(), title: f, onclick: () => open_(f)})));
   show("home");
 }
 const show = id => { for (const x of ["home", "busy", "editor"]) $(x).hidden = x !== id; $("projbar").hidden = id !== "editor"; if (id === "editor" && P) { drawLane(); drawWave(); } };

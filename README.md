@@ -375,8 +375,7 @@ branch and one pull request.
 ### Working with Claude Code
 
 `CLAUDE.md` is loaded automatically by Claude Code. It records the
-architecture, data conventions, verified facts about HERO13 telemetry (and the
-quirks of the `telemetrik` parser), and the prioritised task list. A good way
+architecture, data conventions, verified facts about HERO13 telemetry, and the prioritised task list. A good way
 to work is one roadmap item per session: *"Work on 0.3: verify on real
 footage."*
 
@@ -536,8 +535,9 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
 - HyperSmooth stabilises the picture, so gyro shake over-states visible shake.
   That's why the handling gate also requires blur, a big orientation change, or
   low speed.
-- The telemetry parser (`telemetrik`) returns raw bytes for some HERO13 streams
-  and mislabels camera temperature. Butterfly works around both.
+- Telemetry needs the GoPro's own file. HERO5 and later record motion, and most
+  record GPS when it's switched on. Older cameras, and copies re-saved by another
+  program, have none, so gauges aren't offered for them.
 
 ## Changelog
 
@@ -552,11 +552,18 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
     shot behind it. The last shot lingers to make room. `--no-logo` skips it.
   - Quick previews: only the cuts an edit touches are repainted, and 4K clips get
     small working copies in `.butterfly/proxies` (exports read the originals).
-  - Gauges for speed, height and route. This also fixed a bug: HERO5 to HERO11
-    speeds read as almost zero, because the telemetry library scales them wrongly.
+  - Gauges for speed, height and route. Telemetry has its own reader now: HERO5
+    to HERO7 clips used to give none at all, and speeds from before the HERO11
+    read as almost zero.
   - Search your footage by describing it, and a photo finder.
   - Glass titles, split, earlier versions, several export formats at once, and a
-    redesigned app. `CACHE_VERSION` is 18.
+    redesigned app. `CACHE_VERSION` is 19.
+  - Real use: damaged files are left out and named, missing clips are marked, a
+    folder of photos makes a reel, choices made by hand survive a new take, locked
+    cuts stay exactly as they were, and edits say whether they are saved.
+  - Reels never replay footage. When there are fewer good moments than the length
+    asked for, the reel is shorter and says so, with a button to fill it anyway.
+  - 4K exports take about half the time, and so does choosing and framing cuts.
   - Work runs side by side: three clips are analysed at once (the models take turns
     on the GPU), and on bigger processors the reel is painted in several stretches.
   - A new compositor: whips, zooms, flashes, light leaks and fades, speed
@@ -704,9 +711,8 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
 
 ## Acknowledgements
 
-- [`telemetrik`](https://github.com/kmatzen/telemetrik) for GPMF parsing, and
-  GoPro's open [`gpmf-parser`](https://github.com/gopro/gpmf-parser)
-  documentation.
+- GoPro's open [`gpmf-parser`](https://github.com/gopro/gpmf-parser)
+  documentation, which the telemetry reader follows.
 - [OpenCLIP](https://github.com/mlfoundations/open_clip) for the vision models.
 - [librosa](https://librosa.org) for beat tracking, and [FFmpeg](https://ffmpeg.org).
 

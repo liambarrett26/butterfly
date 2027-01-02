@@ -348,6 +348,9 @@ def journey_checks(tmp: Path) -> dict:
             engine.render_project(p, tmp / "g.mp4", 360)
             shown[name] = read(tmp / "g.mp4", 160, 90)
         journey.track = lambda q: tr
+        p.gauge, p.cuts[1].text = "full", "Hi"
+        engine.render_project(p, tmp / "g.mp4", 360)
+        captioned = np.abs(read(tmp / "g.mp4", 160, 90)[15] - shown["off"][15])
         sums = journey.stats([tmp / "clock.mp4", tmp / "white.mp4"])
     finally:
         journey.track = real
@@ -356,6 +359,7 @@ def journey_checks(tmp: Path) -> dict:
         "telemetry: read from every GoPro since the HERO5, damaged tracks ignored": broken and abs(np.linalg.norm(a["ACCL"][0]) - 9.81) < .01 and np.allclose(n9, [45.1, 6.07, 2100, 15]),
         "gps: height and speed of older GoPros read right, spikes dropped": abs(v[5, 2] - 2100) < 1 and abs(v[5, 3] - 15) < .01 and abs(calm["speed"] - 15).max() < 1 and np.ptp(calm["y"]) < 200,
         "gps: distance and top speed add up": abs(sums["km"] - .3) < .02 and abs(sums["top"] - 15) < .1 and sums["clips"] == 2,
+        "gauges: move to the top when captions need the bottom": captioned[:40, :60].max() > 40 and captioned[50:].max() < 12,
         "gauges: drawn only on cuts that moved, and the picture is untouched without GPS": diff["on"][15] > 40 and diff["on"][45] < 8 and diff["slow"].max() < 8 and diff["none"].max() < 8,
     }
 
@@ -522,6 +526,12 @@ def rough_checks(source: Path, tmp: Path) -> dict:
     s = settle(lambda s: s["project"] and s["draft"] == s["rev"])
     damaged = s["skipped"] == ["GX019999.MP4"] and bool(s["project"]) and not s["error"]
     (folder / "GX019999.MP4").unlink()
+    card = tmp / "card"
+    (card / "100GOPRO").mkdir(parents=True)
+    shutil.copy(folder / "GX010063.MP4", card / "100GOPRO")
+    ask("/api/open", {"folder": str(card)})
+    s = settle(lambda s: False, 15)
+    inner = s["inside"] == [str(card.resolve() / "100GOPRO")] and "inside" in s["error"]
     ask("/api/open", {"folder": str(folder)})
     ask("/api/close", {})
     s = settle(lambda s: not s["folder"])
@@ -532,6 +542,7 @@ def rough_checks(source: Path, tmp: Path) -> dict:
         "app: an old window can't overwrite a newer edit, a wrong song is refused": late == 409 and song[0] == 400 and b"as a song" in song[1],
         "app: a missing clip is marked, and the rest can still be edited": missing or str((s["missing"], still_ok, s2["error"], s3["error"])),
         "app: a damaged file is left out and named": damaged,
+        "app: points to the folders inside one that has no videos itself": inner,
         "app: a folder can be left while it is being watched": left,
     }
 

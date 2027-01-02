@@ -170,3 +170,4 @@ dialog{width:min(520px,94vw);padding:24px}dialog h3{font-size:13px;margin:18px 0
 .reelbox{position:relative;min-width:0}.reelbox .reel{width:100%}.reelbox .off{position:absolute;right:7px;top:7px;z-index:2;background:#000a;color:#fff;opacity:0;border-radius:50%;width:28px;height:28px;padding:0}.reelbox:hover .off,.reelbox .off:focus-visible{opacity:1}
 dialog{overflow-wrap:anywhere}dialog .btns button{max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .cut .h.in{right:auto;left:0}dialog .btns button[aria-pressed=true]{border-color:var(--acc);background:#2a1f18}
+#inside{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;align-items:center;margin-top:16px;color:var(--dim)}#inside button{color:var(--fg)}
