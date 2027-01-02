@@ -294,7 +294,7 @@ def step_back(cut: Cut, seen: list, iw: int, ih: int, w: int, h: int) -> bool:
     groups = []
     for t, faces in seen:
         big = max((b[2] * b[3] for b in faces), default=0)
-        main = [(x - .6 * bw, y - .7 * bh, x + .6 * bw, y + .55 * bh) for x, y, bw, bh in faces if bw * bh > .3 * big and bh > .1]
+        main = [(x - .6 * bw, y - .7 * bh, x + .6 * bw, y + .55 * bh) for x, y, bw, bh in faces if bw * bh > .2 * big and bh > .1]
         if len(main) > 1:
             groups.append((t, main))
     if len(groups) < max(.4 * sum(bool(f) for _, f in seen), 1):

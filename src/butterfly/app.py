@@ -356,7 +356,7 @@ class Studio:
                     c.start = min(c.start, max(limit - span, 0))
                 o = old.get(c.id)
                 if o and o.source == c.source and o.grade:
-                    c.grade, c.focus, c.head, c.mark = o.grade, o.focus, o.head, o.mark      # measured here; the window's copy may be older
+                    c.grade, c.focus, c.room, c.head, c.mark = o.grade, o.focus, o.room, o.head, o.mark      # measured here; the window's copy may be older
                     for k, v in self.measured.get(c.id, {}).items():     # and so may these, unless they were set by hand
                         if getattr(c, k) == v:
                             setattr(c, k, getattr(o, k))
@@ -390,12 +390,14 @@ class Studio:
                 director.finish(c, by_name.get(c.source), q, self.models[3] if self.models else None)
                 if c.id in todo and not todo[c.id]:      # a trim keeps hand-set levels
                     c.volume = was["volume"]
-                    if not was["sway"]:
+                    if not was["sway"] and c.room == own.room == 1:     # a picture that steps back is never tilted
                         c.roll, c.turn, c.sway = was["roll"], was["turn"], []
+                if c.room < 1:
+                    was["move"] = own.move               # nor does it move
                 with self.lock:
                     if p is self.project:                # else a newer edit still needs it
                         self.measured[c.id] = was
-                        for k in ("grade", "focus", "head", "mark", *was):
+                        for k in ("grade", "focus", "room", "head", "mark", *was):
                             setattr(own, k, getattr(c, k))
                         self.stale.pop(c.id, None)
                 self.tell(0, "Grading and framing")
@@ -426,9 +428,11 @@ class Studio:
                 p = Project.from_dict({**first.to_dict(), "aspect": a})
                 by_name = {c.path.name: c for c in self.clips}
                 for c in p.cuts:
-                    roll, turn, vol, sway = c.roll, c.turn, c.volume, c.sway
+                    roll, turn, vol, sway, room = c.roll, c.turn, c.volume, c.sway, c.room
                     director.finish(c, by_name.get(c.source), p, self.models[3] if self.models else None)
-                    c.roll, c.turn, c.volume, c.sway = roll, turn, vol, sway
+                    c.volume = vol
+                    if c.room == room == 1:              # a picture that steps back is never tilted
+                        c.roll, c.turn, c.sway = roll, turn, sway
             told = f"{a} ({k + 1} of {len(todo)})" if len(todo) > 1 else ""
             made.append(str(self._export_one(p, res, lambda s, m, k=k, told=told: self.tell((k + s) / len(todo), told or m))))
         with self.lock:
