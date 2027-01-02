@@ -636,11 +636,12 @@ $("undo").onclick = () => travel(undo, redo); $("redo").onclick = () => travel(r
 let exporting = null;                                       // {at: when it began, n: exports finished before it}; outlives a reload
 try { exporting = JSON.parse(sessionStorage.getItem("export")); } catch { /* private window */ }
 const keepExport = x => { exporting = x; try { x ? sessionStorage.setItem("export", JSON.stringify(x)) : sessionStorage.removeItem("export"); } catch { /* private window */ } };
+const exportShare = share => { if (share !== exportShare.now) tell("progress", {share: exportShare.now = share}); };      // for the Dock, and for the question before quitting; -1 when there is none
 $("export").onclick = () => {
   const d = $("dlg"), shapes = new Set([P.aspect]);
   let res = 1080;
   const names = {"16:9": "TV, YouTube", "9:16": "Reels, TikTok", "1:1": "Square", "4:5": "Instagram"};
-  const go = el("button", {className: "primary", textContent: "Export", onclick: () => { d.close(); keepExport({at: Date.now(), n: state.finished}); tell("progress", {share: 0}); attempt(async () => { try { if (sending) await deliver(); await api("/api/export", {res, aspects: opt.aspects.filter(a => shapes.has(a))}); } catch (e) { keepExport(null); tell("progress", {share: -1}); throw e; } tick(); })(); }});
+  const go = el("button", {className: "primary", textContent: "Export", onclick: () => { d.close(); keepExport({at: Date.now(), n: state.finished}); exportShare(0); attempt(async () => { try { if (sending) await deliver(); await api("/api/export", {res, aspects: opt.aspects.filter(a => shapes.has(a))}); } catch (e) { keepExport(null); exportShare(-1); throw e; } tick(); })(); }});
   const size = el("p", {className: "hint"});
   const say = () => { const n = shapes.size, mb = total() * (res > 1080 ? 55 : 18) / 8 * n; go.disabled = !n; go.textContent = n > 1 ? `Export ${n} videos` : "Export"; size.textContent = `${mmss(total())}${n > 1 ? " each" : ""}, roughly ${Math.max(Math.round(mb / 5) * 5, 5)} MB${n > 1 ? " in all" : ""}. Saved next to your clips.`; };
   const quality = [[1080, "Full HD"], [2160, "4K"]], c = selected() || P.cuts[0];
@@ -721,6 +722,7 @@ async function tick() {
       const fresh = state.rev !== tick.rev, changed = JSON.stringify(P) !== JSON.stringify(state.project);
       P = state.project; agreed = clone(P); localRev = state.rev; tick.rev = state.rev;
       if (state.folder !== lastFolder || (!moments.length && state.moments)) { moments = await api("/api/moments"); lastFolder = state.folder; shots = null; found = null; picked.clear(); }
+      if (shownDraft < 0) { video.classList.add("early"); video.style.aspectRatio = P.aspect.replace(":", "/"); }
       if (shownDraft < 0) video.poster = thumb(P.cuts[0], P.cuts[0].start + 1, 960);      // something to look at until the first preview
       if (!homeOpen && $("editor").hidden) { show("editor"); opening = false; }
       if (fresh || changed) { const typing = document.activeElement && /INPUT|SELECT/.test(document.activeElement.tagName); render(typing); }
@@ -746,21 +748,20 @@ async function tick() {
     const work = ["draft", "make", "export"].includes(j.kind);
     if (!sending && !work) lost = false;
     if (j.kind === "export") {
-      tell("progress", {share: j.share});
       const spent = (Date.now() - exporting?.at) / 1000, left = exporting && j.share > .08 ? spent / j.share * (1 - j.share) : 0;
       $("status").replaceChildren(`Exporting ${Math.round(100 * j.share)}%` + (left ? `, ${left < 60 ? Math.max(Math.round(left / 5) * 5, 5) + " s" : Math.round(left / 60) + " min"} left ` : " "), el("button", {textContent: "Cancel", onclick: () => api("/api/cancel", {})}));
-    } else { if (tick.exporting) tell("progress", {share: -1}); status(); }
-    tick.exporting = j.kind === "export";
+    } else status();
     $("export").disabled = j.kind === "export";
     if (exporting && j.kind !== "export" && !state.queued.includes("export") && Date.now() - exporting.at > 600) {
       const done = state.finished > exporting.n;
       keepExport(null);
-      if (done) finished(state.exports); else tell("progress", {share: -1});
+      if (done) finished(state.exports);
     }
+    exportShare(j.kind === "export" ? j.share : exporting || state.queued.includes("export") ? 0 : -1);
     if (state.draft >= 0 && state.draft !== shownDraft && P) {
       const at = video.currentTime, playing = !video.paused;
       const first = shownDraft < 0;
-            shownDraft = state.draft; loadWave();
+            shownDraft = state.draft; loadWave(); video.classList.remove("early"); video.style.aspectRatio = "";
       video.src = "/draft.mp4?v=" + state.draft + "-" + Date.now();
       video.onloadedmetadata = () => { video.currentTime = Math.min(first ? 0 : at, Math.max(video.duration - .1, 0)); if (playing) video.play().catch(() => {}); };
     }

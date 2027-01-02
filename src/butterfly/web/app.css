@@ -74,6 +74,7 @@ a{color:var(--trip)}
 #stage{grid-column:2;display:flex;flex-direction:column;padding:0 18px;min-height:0}
 #screen{flex:1;min-height:0;position:relative}
 #screen video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#screen video.early{width:auto;max-width:100%;margin:auto;object-fit:cover}      /* the first picture, in the shape of the reel */
 #screen:fullscreen{background:#000}
 #bigplay{position:absolute;inset:0;margin:auto;width:84px;height:84px;border-radius:50%;padding:0;background:#fffffff0;color:#15201b;opacity:0;pointer-events:none;transition:opacity .2s;display:grid;place-items:center}
 #bigplay.on{opacity:1;pointer-events:auto}#bigplay .ic{width:38px;height:38px;margin-left:5px}

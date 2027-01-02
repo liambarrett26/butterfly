@@ -43,13 +43,15 @@ def hue(x: np.ndarray) -> float:
         return PLAIN
     at = np.degrees(np.arctan2(b, a)) % 360
     n, edges = np.histogram(at, 36, (0, 360), weights=weight)
-    k = int(np.argmax(n + .6 * (np.roll(n, 1) + np.roll(n, -1))))
-    near = np.abs((at - edges[k] - 5 + 180) % 360 - 180) < 20
-    return float((edges[k] + 5 + np.average((at[near] - edges[k] - 5 + 180) % 360 - 180, weights=weight[near] + 1e-9)) % 360)
+    spread = sum(w * np.roll(n, r) for r in range(-4, 5) for w in [1 - abs(r) / 5])       # a broad sea outweighs a narrow sky
+    mid = edges[int(np.argmax(spread))] + 5
+    off = (at - mid + 180) % 360 - 180
+    near = np.abs(off) < 40
+    return float((mid + np.average(off[near], weights=weight[near] + 1e-9)) % 360)
 
 
 def key(p: Project) -> str:
-    return json.dumps([[c.source, round(c.start, 1)] for c in p.cuts] + [p.look])
+    return json.dumps([[c.source, round(c.start, 1)] for c in p.cuts] + [p.look, 2])      # 2: how the colour is chosen
 
 
 def make(folder: Path, p: Project) -> dict:
