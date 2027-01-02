@@ -499,7 +499,8 @@ def order(picks: list, linger: float = 0.0, clips: list[Clip] = (), seen: list =
     first, last = moment(picks[0]), moment(picks[-1])
     late = lambda p: float(np.clip((moment(p) - first) / max(last - first, timedelta(seconds=1)), 0, 1))
     wet = lambda p: float(p.clip.feats["underwater"][int(p.start / C.DT):int((p.start + p.src_dur) / C.DT)].mean()) if "underwater" in p.clip.feats else 0.0
-    worth = lambda e: 2 * e[0] + look(e[1]) - .5 * _quality(e[1], "action") + .25 * _quality(e[1], "faces") + .5 * late(e[1]) - .6 * wet(e[1])
+    again = lambda p: max(1 - abs(p.start - opener.start) / C.SAME_SCENE_S, 0) if p.clip is opener.clip else 0.0     # ending where it began
+    worth = lambda e: 2 * e[0] + look(e[1]) - .5 * _quality(e[1], "action") + .25 * _quality(e[1], "faces") + .5 * late(e[1]) - .6 * wet(e[1]) - 1.2 * again(e[1])
     ends = sorted(ends, key=worth, reverse=True)
     if linger and ends[0][0]:
         looked, left = [], ends[:8]                                  # best first; a look at the frames can only lower a shot's worth,
