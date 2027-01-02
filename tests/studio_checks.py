@@ -261,6 +261,23 @@ def director_checks(clips, folder: Path) -> dict:
     q.cuts[0].dur += .31
     total = q.total
     director.snap(q)
+    ids2 = {"roll": 5.0, "volume": 0.0, "dur": 1.3, "transition": "whip", "tdur": .4}
+    lk = copy.deepcopy(q)
+    lk.cuts[2].locked = True
+    vars(lk.cuts[2]).update(ids2)
+    before_keep = lk.to_dict()
+    held = next(c for c in director.make(clips, folder, length=12, style="chill", keep=lk).cuts if c.id == lk.cuts[2].id)
+    stays = all(getattr(held, k) == v for k, v in ids2.items()) and lk.to_dict() == before_keep
+    far = director.make(clips, folder, length=60, style="calm")
+    runs = [(a, b) for a, b in zip(far.cuts[1:-1], far.cuts[2:-1]) if a.source == b.source]
+    onward = all(a.start < b.start for a, b in runs)
+    for x in (far, director.make(clips, folder, length=45, style="sunny", fill=True)):
+        for a in x.cuts:
+            for b in x.cuts:
+                if a is not b and a.source == b.source:
+                    apart.append(min(a.start + engine.source_span(a), b.start + engine.source_span(b)) - max(a.start, b.start) < .3)
+    someone = type("P", (), {"boxes": lambda self, rgb: ([], [(.5, .55, .3, .3)])})()
+    low = director.title_height(Project(str(folder), [Cut("x")], title="Trip", subtitle="today"), director._on_screen(Cut("x", fit="fit"), [(0, someone.boxes(None))], 1280, 720, 1280, 720, "fit"), 1280, 720)
     whole = director.make(clips, folder, length=45, style="sunny", fill=True).total
     album = folder / "album"
     album.mkdir(exist_ok=True)
@@ -273,8 +290,8 @@ def director_checks(clips, folder: Path) -> dict:
     was = [c.dur for c in f.cuts]
     f.cuts[1].dur += .4
     director.snap(f, {f.cuts[1].id})
-    others = max(abs(a - c.dur) for k, (a, c) in enumerate(zip(was, f.cuts)) if k not in (1, 2, len(was) - 1))
-    beats = np.array(soundtrack.grid(q.music["vibe"], total).beats)
+    others = max(abs(a - c.dur) for k, (a, c) in enumerate(zip(was, f.cuts)) if k != 1)
+    beats = np.array(soundtrack.grid(q.music["vibe"], total, q.music["bpm"]).beats)
     moved = np.cumsum([c.dur for c in q.cuts])[:-1]
     return {
         "director: every style fills the length": all(full),
@@ -283,6 +300,9 @@ def director_checks(clips, folder: Path) -> dict:
         "director: never uses the drop": all(safe),
         "director: locked cuts survive a change of style": kept,
         "director: changing one cut leaves the others alone": others < .16 or others,
+        "director: a locked cut keeps its length, join, level and sound, and the edit it came from is untouched": stays,
+        "director: one clip's neighbouring cuts play forwards": onward,
+        "director: the title moves off whoever is in the opening shot": low < .3 or low > .8 or low,
         "director: fills the length when asked to, whatever the footage": abs(whole - 45) < .05 or whole,
         "director: a folder of photos makes a reel": len(reel.cuts) == 3 and {c.kind for c in reel.cuts} == {"photo"} or len(reel.cuts),
         "director: an edit snaps to the beat and keeps its length": abs(q.total - total) < 1e-6 and all(np.abs(beats - e).min() < .03 for e in moved),

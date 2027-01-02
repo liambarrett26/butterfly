@@ -59,6 +59,7 @@ class Cut:
     turn: int = 0                       # quarter turns (0-3), for clips filmed the wrong way up
     grade: dict = field(default_factory=dict)   # automatic colour correction (looks.measure)
     mark: list = field(default_factory=list)    # [x, y] 0..1 where the closing logo sits, clear of people ([] = middle)
+    head: float = .5                    # height of the title over this cut, 0..1, clear of people
     volume: float = 1.0                 # of the clip's own sound
     text: str = ""                      # caption on this cut
     score: float = 0.0
@@ -79,7 +80,8 @@ class Project:
     auto_colour: bool = True
     aspect: str = "16:9"
     length: float = 30.0
-    music: dict = field(default_factory=lambda: {"mode": "original", "vibe": "sunny", "seed": 0, "path": "", "start": 0.0, "volume": 1.0})
+    asked: float = 0.0                  # the length asked for, when there were fewer good moments than that
+    music: dict = field(default_factory=lambda: {"mode": "original", "vibe": "sunny", "seed": 0, "path": "", "start": 0.0, "volume": 1.0, "bpm": 0.0})
     clip_audio: float = 0.35            # level of the clips' own sound under music
     ending: bool = True                 # fade out at the end
     logo: bool = True                   # the glass butterfly over the closing shot
@@ -165,6 +167,7 @@ def _cut(d: dict) -> Cut:
             raise ValueError(f"unknown {name} {getattr(c, name)!r}")
     c.start, c.dur, c.speed = max(c.start, 0.0), min(max(c.dur, .2), 60.0), min(max(c.speed, .1), 8.0)
     c.tdur, c.roll, c.turn = min(max(c.tdur, 0.0), 2.0), min(max(c.roll, -45.0), 45.0), c.turn % 4
+    c.head = min(max(c.head, .1), .9)
     c.volume = min(max(c.volume, 0.0), 4.0)
     c.focus = [[float(x) for x in p[:3]] for p in (d.get("focus") or []) if len(p) >= 3][:400]
     c.sway = [[float(x[0]), min(max(float(x[1]), -45.0), 45.0)] for x in (d.get("sway") or []) if len(x) >= 2][:400]

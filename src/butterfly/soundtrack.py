@@ -226,11 +226,16 @@ def _sections(bars: int) -> list[tuple[str, int, float]]:
     return out + [("outro", outro, .25)]
 
 
-def plan(vibe: str, length: float) -> tuple[float, int, list[dict], list[float]]:
-    """-> (bpm nudged so a whole number of bars fills `length`, bars, sections, beat times)."""
+def plan(vibe: str, length: float, bpm: float = 0.0) -> tuple[float, int, list[dict], list[float]]:
+    """-> (bpm nudged so a whole number of bars fills `length`, bars, sections, beat times).
+
+    bpm: keep this tempo instead (a reel edited by hand: its other cuts stay on the beat they were on)."""
     base = VIBES[vibe]["bpm"]
     bars = max(1, round(length * base / 240))
-    bpm = bars * 240 / length
+    if bpm and .88 <= bpm / base <= 1.12:
+        bars = max(1, math.floor(length * bpm / 240 + .65))
+    else:
+        bpm = bars * 240 / length
     if not .88 <= bpm / base <= 1.12:             # very short reels: keep the tempo, let the tail ring
         bars, bpm = max(1, math.ceil(length * base / 240)), base
     bar = 240 / bpm
@@ -238,7 +243,7 @@ def plan(vibe: str, length: float) -> tuple[float, int, list[dict], list[float]]
     for name, n, energy in _sections(bars):
         secs.append({"name": name, "start": round(at, 4), "end": round(at + n * bar, 4), "energy": energy})
         at += n * bar
-    beats = [i * bar / 4 for i in range(bars * 4 + 1) if i * bar / 4 <= length + 1e-6]
+    beats = [i * bar / 4 for i in range(bars * 4 + 4) if i * bar / 4 <= length + 1e-6]
     return bpm, bars, secs, beats
 
 
@@ -249,19 +254,19 @@ def _inside(secs: list[dict], length: float) -> list[dict]:
     return out
 
 
-def grid(vibe: str, length: float) -> Music:
+def grid(vibe: str, length: float, bpm: float = 0.0) -> Music:
     """Beats and sections only, without synthesising (instant: the editor's planning step)."""
-    bpm, _, secs, beats = plan(vibe, length)
+    bpm, _, secs, beats = plan(vibe, length, bpm)
     return Music(beats, _inside(secs, length), bpm)
 
 
-def compose(vibe: str, length: float, seed: int = 0) -> Music:
+def compose(vibe: str, length: float, seed: int = 0, bpm: float = 0.0) -> Music:
     """Write and synthesise an original track of exactly `length` seconds."""
     if vibe not in VIBES:
         raise ValueError(f"unknown vibe {vibe!r}: choose from {', '.join(VIBES)}")
     v = VIBES[vibe]
     rng = np.random.default_rng([seed, sorted(VIBES).index(vibe)])
-    bpm, bars, secs, beats = plan(vibe, length)
+    bpm, bars, secs, beats = plan(vibe, length, bpm)
     beat = 60 / bpm
     root = int(rng.choice(v["roots"]))
     prog = v["prog"][int(rng.integers(len(v["prog"])))]
@@ -504,11 +509,33 @@ def track_beats(x: np.ndarray) -> tuple[np.ndarray, float]:
     return np.array(out[::-1]), 6000 / lag
 
 
+def _looped(x: np.ndarray, n: int) -> np.ndarray:
+    """A song shorter than the reel goes round again, from a downbeat to a downbeat, so the join can't be heard as a stumble."""
+    loud = np.flatnonzero(np.abs(x).max(1) > .02 * float(np.abs(x).max()))
+    x = x[: loud[-1] + 1] if len(loud) else x
+    beats, _ = track_beats(x.mean(1))
+    k = (len(beats) - 1) // 4 * 4
+    a, b = (int(beats[0] * SR), int(beats[k] * SR)) if k >= 4 else (0, len(x))
+    f = min(int(.02 * SR), (b - a) // 4)
+    ramp = np.linspace(0, 1, f, dtype=np.float32)[:, None]
+    out, body = [x[:b].copy()], x[a:b]
+    have = b
+    while have < n:
+        out[-1][-f:] *= 1 - ramp
+        again = body.copy()
+        again[:f] *= ramp
+        out.append(again)
+        have += len(body)
+    return np.concatenate(out)[:n]
+
+
 def analyse_song(path: Path, start: float, length: float) -> Music:
     """Beats, bar phase and loud/quiet sections of a stretch of your own song."""
     x = load_audio(path, start, length)
     if len(x) < SR:
         raise ValueError(f"{Path(path).name} has no audio at {start:.0f} s")
+    if len(x) < (length - .3) * SR:
+        x = _looped(x, int(length * SR))
     mono = x.mean(1)
     beats, bpm = track_beats(mono)
     if len(beats) < 8:                                          # no clear pulse: an even, calm grid

@@ -85,19 +85,33 @@ let onTheWay = null;
 async function deliver() {                                // one at a time, each built on the one before
   clearTimeout(sendTimer);
   if (onTheWay) { await onTheWay; if (!sending) return; }
-  const n = sending, body = payload();
+  const n = sending, body = payload(), from = agreed;
   send.snap = false;
   onTheWay = api("/api/project", body).then(r => {
-    localRev = r.rev; lost = false;
+    localRev = r.rev; lost = false; agreed = body.project = clone(body.project);
     if (n === sending) sending = 0; else { clearTimeout(sendTimer); sendTimer = setTimeout(deliver, 350); }
   }).catch(e => {
     if (e.offline) { lost = true; send.snap = send.snap || body.snap; sendTimer = setTimeout(deliver, 2500); return; }
+    if (e.stale && from) return rebase(from, e);
     sending = 0; localRev = -1; undo.pop();                 // refused: go back to what Butterfly has
     toast(e.message);
   }).finally(() => { onTheWay = null; status(); });
   await onTheWay;
   tick();
 }
+async function rebase(from, e) {                          // a new take arrived while typing: put the words and settings on it
+  const now = await api("/api/state"), mine = Object.keys(P).filter(k => !["cuts", "length", "asked", "music"].includes(k) && JSON.stringify(P[k]) !== JSON.stringify(from[k]));
+  const cutsToo = JSON.stringify(P.cuts) !== JSON.stringify(from.cuts) || JSON.stringify(P.music) !== JSON.stringify(from.music);
+  if (!now.project) return;
+  const next = clone(now.project);
+  for (const k of mine) next[k] = P[k];
+  P = next; agreed = clone(now.project); localRev = now.rev; state = now;
+  sending = mine.length ? 1 : 0;
+  if (mine.length) { clearTimeout(sendTimer); sendTimer = setTimeout(deliver, 50); }
+  if (cutsToo) toast(e.message);
+  render(true);
+}
+let agreed = null;                                         // the edit as Butterfly last had it
 let lost = false;
 function status() {
   if (state.job && state.job.kind === "export" && !lost) return;
@@ -169,7 +183,7 @@ function drawLane() {
       style: {left: pc(t), width: `calc(${pc(c.dur)} - 3px)`}},
       el("div", {className: "tiles"}, ...tiles(c, c.dur / T * $("track").clientWidth)),
       el("span", {className: "d", textContent: c.dur.toFixed(1) + "s" + (c.speed !== 1 ? ` · ${+c.speed.toFixed(2)}×` : c.ramp !== "none" ? " · ramp" : "")}),
-      el("span", {className: "l", textContent: c.text ? "T" : ""}, c.locked ? icon("lock") : null), el("i", {className: "h", title: "Drag to change the length"}));
+      el("span", {className: "l", textContent: c.text ? "T" : ""}, c.locked ? icon("lock") : null), el("i", {className: "h in", title: "Drag to change where it starts"}), el("i", {className: "h", title: "Drag to change the length"}));
     e.dataset.id = c.id;
     kids.push(e);
     if (i) kids.push(el("button", {className: "join" + (c.transition === "cut" ? " cutj" : ""), textContent: JOIN[c.transition], title: NAMES[c.transition],
@@ -245,7 +259,7 @@ const PANES = {
     el("div", {className: "cards"}, ...Object.entries(opt.styles).map(([k, v], i) => { const c = P.cuts[(i + 1) % P.cuts.length];
       return el("button", {className: "card pic", "aria-pressed": k === (making.style || P.style), onclick: () => remake({style: k})}, el("i", {style: {backgroundImage: `url("${lookOf(c, v.look)}")`}}), el("b", {textContent: v.label}), el("span", {textContent: v.about})); })),
     h3("Length"),
-    el("div", {className: "btns"}, ...[15, 30, 45, 60, 90].map(s => el("button", {textContent: s < 60 ? s + " s" : s / 60 + " min", "aria-pressed": wanted() === s,
+    el("div", {className: "btns"}, ...[15, 30, 45, 60, 90].map(s => el("button", {textContent: s < 60 ? s + " s" : mmss(s), "aria-pressed": wanted() === s,
       className: wanted() === s ? "primary" : "", onclick: () => remake({length: s})}))),
     state.short > total() + 1 && !making.length ? el("div", {className: "note"}, `There are about ${Math.round(total())} seconds of good moments here, so the reel stops there. `,
       el("button", {className: "small", textContent: `Fill ${mmss(state.short)} anyway`, onclick: () => remake({length: state.short, fill: true})})) : null,
@@ -339,12 +353,12 @@ const PANES = {
         found ? el("button", {type: "button", textContent: "Clear", onclick: () => { found = null; drawPane(); }}) : null) : null,
       found ? hint(!list.length ? `Nothing here looks like “${found.q}”.` : list[0].close === false ? `Nothing here clearly shows “${found.q}”. These come nearest.` : `Best matches for “${found.q}”, closest first.`) : null,
       hint(c ? `Click to swap it in for cut ${P.cuts.indexOf(c) + 1}. Use + to add it after.` : "Click a moment to add it."),
-      found ? null : el("div", {className: "row"}, el("select", {"aria-label": "Show", onchange: e => { filter = e.target.value; drawPane(); }}, ...Object.entries({all: "Everything good", unused: "Not in the reel", video: "Videos", photo: "Photos"}).map(([k, t]) => el("option", {value: k, textContent: t, selected: k === filter}))),
+      found ? null : el("div", {className: "row"}, el("select", {"aria-label": "Show", onchange: e => { filter = e.target.value; drawPane(); }}, ...Object.entries({all: "All clips", unused: "Not in the reel", video: "Videos", photo: "Photos"}).map(([k, t]) => el("option", {value: k, textContent: t, selected: k === filter}))),
         el("button", {textContent: sortBest ? "Best first" : "By time", onclick: () => { sortBest = !sortBest; drawPane(); }})),
       el("div", {className: "grid"}, ...list.map(m => {
         const e = el("div", {className: "mom" + (used(m) ? " used" : ""), role: "button", tabIndex: 0, title: `${m.source} at ${mmss(m.start)}\n${reasons(m.why)}`, "aria-label": `${m.source} at ${mmss(m.start)}`},
           el("img", {loading: "lazy", src: thumb(m, m.start + m.dur / 2), alt: ""}), el("span", {className: "tag", textContent: m.kind === "photo" ? "Photo" : mmss(m.start)}),
-          !found && m.score > .75 * top ? el("span", {className: "star", textContent: "★"}) : null,
+          m.weak ? el("span", {className: "star", textContent: "Weak", title: "Nothing in this clip passed the quality checks. This is the best of it."}) : !found && m.score > .75 * top ? el("span", {className: "star", textContent: "★"}) : null,
           c ? el("button", {textContent: "+", title: "Add after the selected cut", style: {position: "absolute", right: "4px", top: "4px", padding: "0 8px", zIndex: 3}, onclick: ev => { ev.stopPropagation(); useMoment(m, false); }}) : null);
         const go = () => useMoment(m, !!c);
         e.addEventListener("click", go);
@@ -426,7 +440,6 @@ const remake = attempt(async o => {
     if (sending) await deliver();
     await api("/api/make", {style: P.style, aspect: P.aspect, length: Math.round(state.short > total() + 1 ? state.short : P.length), keep: P.cuts.some(c => c.locked), ...making});
   } catch (e) { making = {}; drawPane(); throw e; }
-  localRev = -1;
   tick();
 });
 
@@ -435,7 +448,7 @@ $("track").addEventListener("pointerdown", e => {
   const box = e.target.closest(".cut");
   if (!box || e.button) return;
   const id = box.dataset.id, i = P.cuts.findIndex(c => c.id === id), c = P.cuts[i], W = $("track").clientWidth, T = total(), x0 = e.clientX;
-  const resize = e.target.classList.contains("h");
+  const resize = e.target.classList.contains("h"), front = e.target.classList.contains("in"), room = c.kind === "photo" ? 9 : c.start / c.speed;
   let moved = false, to = i, dur = c.dur, gap;
   box.setPointerCapture(e.pointerId);
   box.onpointermove = ev => {
@@ -443,8 +456,9 @@ $("track").addEventListener("pointerdown", e => {
     if (!moved && Math.abs(dx) < 4) return;
     moved = true;
     if (resize) {
-      dur = clamp(c.dur + dx / W * T, .5, 12);
+      dur = clamp(c.dur + (front ? -dx : dx) / W * T, .5, front ? Math.min(12, c.dur + room) : 12);
       box.style.width = 100 * dur / T + "%";
+      if (front) box.style.left = 100 * (startOf(i) + c.dur - dur) / T + "%";
       box.querySelector(".d").textContent = dur.toFixed(1) + "s";
     } else {
       box.classList.add("drag");
@@ -460,7 +474,7 @@ $("track").addEventListener("pointerdown", e => {
     box.onpointermove = box.onpointerup = box.onpointercancel = null;
     if (sel !== id || !moved) { sel = id; if (tab !== "moments") tab = "cut"; }
     if (!moved) { video.currentTime = Math.min(landing(i), video.duration || 0); render(); return; }
-    if (resize) reshape(p => p.cuts[i].dur = +dur.toFixed(2));
+    if (resize) reshape(p => { if (front && c.kind === "video") p.cuts[i].start = +Math.max(c.start + (c.dur - dur) * c.speed, 0).toFixed(2); p.cuts[i].dur = +dur.toFixed(2); });
     else if (to !== i && to !== i + 1) reshape(p => { const [x] = p.cuts.splice(i, 1); p.cuts.splice(to > i ? to - 1 : to, 0, x); });
     render();
   };
@@ -493,7 +507,7 @@ const takeStill = attempt(async () => {
 $("still").onclick = takeStill;
 $("zoom").oninput = () => { const lane = $("lane"), at = video.duration ? video.currentTime / video.duration : 0; $("inner").style.width = $("zoom").value * 100 + "%"; lane.scrollLeft = at * $("inner").clientWidth - lane.clientWidth / 2; drawWave(); drawHead(); clearTimeout(drawLane.later); drawLane.later = setTimeout(drawLane, 180); };
 $("keys").onclick = () => {
-  const d = $("dlg"), rows = {"Space": "Play or pause", "← →": "Previous or next cut", "S": "Split the cut at the playhead", "P": "Save the picture as a photo", "Delete": "Remove the selected cut", "⌘Z": "Undo", "⇧⌘Z": "Redo", "F": "Full screen", "?": "This list"};
+  const d = $("dlg"), rows = {"Space": "Play or pause", "← →": "Previous or next cut", "⌥← ⌥→": "Move the selected cut", "S": "Split the cut at the playhead", "P": "Save the picture as a photo", "Delete": "Remove the selected cut", "⌘Z": "Undo", "⇧⌘Z": "Redo", "F": "Full screen", "?": "This list"};
   d.replaceChildren(el("h2", {textContent: "Keyboard shortcuts"}), el("dl", {className: "keys"}, ...Object.entries(rows).flatMap(([k, v]) => [el("dt", {textContent: k}), el("dd", {textContent: v})])), el("div", {className: "btns"}, el("button", {textContent: "Close", onclick: () => d.close()})));
   d.showModal();
 };
@@ -523,8 +537,14 @@ document.addEventListener("keydown", e => {
   if ($("editor").hidden || $("dlg").open) return;
   const typing = /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== "range" && e.target.type !== "checkbox";
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !typing) { e.preventDefault(); e.shiftKey ? travel(redo, undo) : travel(undo, redo); return; }
-  if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   const i = P ? P.cuts.findIndex(c => c.id === sel) : -1;
+  if (e.altKey && !typing && i >= 0 && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    e.preventDefault();
+    const j = i + (e.key === "ArrowRight" ? 1 : -1);
+    if (j >= 0 && j < P.cuts.length) reshape(p => { const [x] = p.cuts.splice(i, 1); p.cuts.splice(j, 0, x); });
+    return;
+  }
+  if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === " " && e.target.tagName !== "BUTTON") { e.preventDefault(); play(); }
   else if (e.key === "Enter" && e.target.classList.contains("cut")) { sel = e.target.dataset.id; tab = "cut"; render(); }
   else if (e.target.type === "range") return;
@@ -565,7 +585,7 @@ function finished(files) {
   const d = $("dlg"), v = el("video", {src: "/exported.mp4?i=0&v=" + Date.now(), controls: true, playsInline: true});
   video.pause();
   d.replaceChildren(el("h2", {textContent: files.length > 1 ? `${files.length} videos ready` : "Your video is ready"}), v,
-    files.length > 1 ? el("div", {className: "btns"}, ...files.map((f, i) => el("button", {textContent: f.split("/").pop(), onclick: () => { v.src = `/exported.mp4?i=${i}&v=${Date.now()}`; v.play().catch(() => {}); }}))) : hint(files[0].split("/").pop()),
+    files.length > 1 ? el("div", {className: "btns"}, ...files.map((f, i) => el("button", {textContent: f.split("/").pop(), "aria-pressed": i === 0, onclick: e => { for (const b of e.currentTarget.parentNode.children) b.setAttribute("aria-pressed", b === e.currentTarget); v.src = `/exported.mp4?i=${i}&v=${Date.now()}`; v.play().catch(() => {}); }}))) : hint(files[0].split("/").pop()),
     el("div", {className: "btns end"}, opt.dialog ? el("button", {textContent: "Show in Finder", onclick: () => api("/api/reveal", {})}) : null, el("button", {className: "primary", textContent: "Done", onclick: () => { v.pause(); d.close(); }})));
   if (!d.open) d.showModal();
 }
@@ -608,7 +628,7 @@ async function tick() {
     if (state.project && !sending && state.folder && !busy && state.rev !== -1 && (localRev === -1 || state.rev === localRev || state.rev > localRev)) {
       if (state.job.kind !== "make" && !state.queued.includes("make")) making = {};
       const fresh = state.rev !== tick.rev, changed = JSON.stringify(P) !== JSON.stringify(state.project);
-      P = state.project; localRev = state.rev; tick.rev = state.rev;
+      P = state.project; agreed = clone(P); localRev = state.rev; tick.rev = state.rev;
       if (state.folder !== lastFolder || (!moments.length && state.moments)) { moments = await api("/api/moments"); lastFolder = state.folder; shots = null; found = null; picked.clear(); }
       if (shownDraft < 0) video.poster = thumb(P.cuts[0], P.cuts[0].start + 1, 960);      // something to look at until the first preview
       if (!homeOpen && $("editor").hidden) { show("editor"); opening = false; }
