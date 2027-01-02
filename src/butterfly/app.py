@@ -26,6 +26,7 @@ import re
 import secrets
 import shutil
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -880,12 +881,22 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "Something went wrong with that. The details are in Butterfly's log."}, 500)
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        """Without looking up this computer's name, which makes macOS ask about finding devices on the network."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def handle_error(self, *a):                          # a browser dropping a connection is normal
+        pass
+
+
 def serve(studio: Studio, port: int = 0) -> tuple[ThreadingHTTPServer, str]:
     """-> (server, the address that opens the window). Loopback only."""
     key = secrets.token_urlsafe(24)
-    srv = ThreadingHTTPServer(("127.0.0.1", port), type("AppHandler", (Handler,), {"studio": studio, "key": key}))
-    srv.daemon_threads = True
-    srv.handle_error = lambda *a: None                   # a browser dropping a connection is normal
+    srv = Server(("127.0.0.1", port), type("AppHandler", (Handler,), {"studio": studio, "key": key}))
     return srv, f"http://127.0.0.1:{srv.server_address[1]}/?k={key}"
 
 

@@ -166,6 +166,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
 
     /// The close, minimise and zoom buttons sit in the middle of the page's own top bar.
     func placeLights() {
+        guard !window.styleMask.contains(.fullScreen) else { return }
         for (i, kind) in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].enumerated() {
             guard let b = window.standardWindowButton(kind), let bar = b.superview, let holder = bar.superview else { continue }
             if i == 0 {
@@ -178,7 +179,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         }
     }
     func windowDidResize(_ n: Notification) { if !window.styleMask.contains(.fullScreen) { placeLights() } }
-    func windowDidBecomeKey(_ n: Notification) { if !window.styleMask.contains(.fullScreen) { placeLights() } }
+    func windowDidUpdate(_ n: Notification) {            // macOS puts them back whenever the title or the focus changes
+        guard !window.styleMask.contains(.fullScreen), let b = window.standardWindowButton(.closeButton), let holder = b.superview?.superview else { return }
+        if holder.frame.height != barHeight || b.frame.origin.x != 18 || b.frame.origin.y != (barHeight - b.frame.height) / 2 { placeLights() }
+    }
     func windowDidEnterFullScreen(_ n: Notification) { send("wide", true) }
     func windowWillExitFullScreen(_ n: Notification) { send("wide", false) }
     func windowDidExitFullScreen(_ n: Notification) { placeLights() }
@@ -227,12 +231,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
             return choose(d["what"] as? String ?? "folder") { replyHandler($0, nil) }
         case "screen":
             screen = d["name"] as? String ?? ""
-            if screen != "editor" { window.title = "Butterfly"; window.representedURL = nil; folder = "" }
+            if screen != "editor" { window.title = "Butterfly"; folder = ""; placeLights() }
         case "edit":
             canUndo = d["undo"] as? Bool ?? false
             canRedo = d["redo"] as? Bool ?? false
             hasCut = d["cut"] as? Bool ?? false
-            window.title = d["title"] as? String ?? "Butterfly"
+            let title = d["title"] as? String ?? "Butterfly"
+            if window.title != title { window.title = title; placeLights() }
             folder = d["folder"] as? String ?? ""
         case "drag":
             if let press { window.performDrag(with: press) }

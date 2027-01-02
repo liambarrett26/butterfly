@@ -14,7 +14,12 @@ open -a "$app" "$clips"
 for i in $(seq 120); do [ -s "$clips/.butterfly/wings.jpg" ] && break; sleep 1; done
 [ -s "$clips/.butterfly/draft.mp4" ] || { screencapture -x "$out/failed.png"; echo "No reel was made"; exit 1; }
 sleep 4; screencapture -x "$out/2-editor.png"
-osascript -e 'tell application "System Events" to keystroke "0" using command down' || true
+keys() { osascript -e "tell application \"System Events\" to $1" || true; }
+keys 'set position of window 1 of process "Butterfly" to {0, 30}'
+keys 'click at {182, 52}'                                  # Footage, in the page's own top bar, where the title bar also is
+keys 'keystroke "k" using command down'
+sleep 2; screencapture -x "$out/2b-footage-playing.png"
+keys 'keystroke "0" using command down'
 sleep 2; screencapture -x "$out/3-reels.png"
 osascript -e 'quit app "Butterfly"'
 for i in $(seq 10); do pgrep -f "butterfly.app --no-open" >/dev/null || { echo "The app made a reel, and its engine stopped with it"; exit 0; }; sleep 1; done

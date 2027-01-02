@@ -35,14 +35,21 @@ built around that.
 ## The app
 
 ```bash
-butterfly-app                     # choose a folder in the window
-butterfly-app ~/Movies/GoPro      # or open one straight away
-butterfly-app --install           # adds Butterfly to ~/Applications (macOS)
+butterfly-app --install           # builds Butterfly.app into ~/Applications
 ```
 
-It opens in your browser, but runs entirely on this computer: the server only
-answers on `127.0.0.1`, to the window it opened. Open a folder and it makes a
-first edit by itself. After that:
+Butterfly is a Mac app: its own window, menus, file dialogs and sharing, around
+the engine in this installation. Choose a folder, or drop one on the window or
+the Dock icon, and it makes a first edit by itself. Building it needs Apple's
+Command Line Tools (`xcode-select --install`), not Xcode. Run `--install` again
+after changing anything in `src/butterfly/mac/`, or if Python moves. The engine
+runs only while the app is open, and only answers to its window.
+
+Every reel is shown as a butterfly with its shots in the wings, and the window
+takes its colour from the footage.
+
+Without the app, `butterfly-app ~/Movies/GoPro` opens the same editor in a
+browser. In the editor:
 
 - **Style** changes the cutting, music, colour and transitions together. Pick
   a length, or ask for another take: new music, and other good moments where

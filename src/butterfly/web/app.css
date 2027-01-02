@@ -142,7 +142,7 @@ input[type=range]:active::-webkit-slider-thumb{background:var(--trip)}
 #lane{grid-column:1/-1;position:relative;background:var(--panel);padding:0 18px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
 #inner{position:relative;min-width:100%}
 #ruler{height:24px;position:relative;touch-action:none}
-#ruler span{position:absolute;top:5px;transform:translateX(-50%);color:var(--dim);font-size:11px;font-variant-numeric:tabular-nums;pointer-events:none}#ruler span:first-child{transform:none}
+#ruler span{position:absolute;top:5px;transform:translateX(-50%);color:var(--dim);font-size:11px;font-variant-numeric:tabular-nums;pointer-events:none}#ruler span:first-child{transform:none;padding-left:9px}
 #track{position:relative;height:84px}
 .cut{position:absolute;top:0;bottom:0;overflow:hidden;background:var(--well);touch-action:none;isolation:isolate}
 .tiles{position:absolute;inset:0;display:flex;z-index:-1}.tiles i{flex:1;background:center/cover}
