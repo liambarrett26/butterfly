@@ -147,6 +147,19 @@ def engine_checks(tmp: Path) -> dict:
     blue = np.clip(gray * [.35, 1.0, 1.1], 0, 1)
     cast = looks.correct(blue, looks.measure((blue * 255).astype(np.uint8), 1.0)).mean((0, 1, 2))
     ok["looks: underwater blue cast is reduced"] = cast[0] / cast[2] > 1.25 * (.35 / 1.1)
+    hill = np.empty((1, 90, 160, 3))
+    hill[:] = [.52, .53, .55]                                    # snow the way a camera meters it: grey
+    hill[:, 60:] = [.34, .40, .52]                               # …blue in the shade
+    hill[:, :20] = [.10, .22, .50]                               # a deep sky
+    hill[:, 40:50, 70:80] = .03                                  # a skier in black
+    hill += np.random.default_rng(1).normal(0, .012, hill.shape)
+    hill = np.clip(hill, 0, 1)
+    done = looks.grade(hill, looks.measure((hill * 255).astype(np.uint8), 0.0), "sunny", 1.0)[0]
+    sun, shade = done[25:38].mean((0, 1)), done[65:].mean((0, 1))
+    ok["looks: grey snow turns white, keeps blue shade and isn't blown out"] = bool(sun.min() > .80 and np.ptp(sun) < .05 and shade[2] - shade[0] > .08 and (done.min(-1) > .985).mean() < .01) or (sun.round(2).tolist(), shade.round(2).tolist())
+    ramp = np.linspace(0, 1, 256)[:, None].repeat(3, 1)
+    dark = lambda g: float((looks.grade(ramp, g, "vivid", 1.0) @ looks.LUMA < 8 / 255).mean())
+    ok["looks: a contrasty clip gets less extra contrast"] = dark({"lo": 0.0, "hi": 1.0, "med": .5, "wb": [1, 1, 1]}) < .6 * float((looks.style(ramp, "vivid") @ looks.LUMA < 8 / 255).mean())
     return ok
 
 
