@@ -43,7 +43,7 @@ def hue(x: np.ndarray) -> float:
         return PLAIN
     at = np.degrees(np.arctan2(b, a)) % 360
     n, edges = np.histogram(at, 36, (0, 360), weights=weight)
-    spread = sum(np.roll(n, r) for r in range(-6, 7))      # a broad sea outweighs a narrow sky
+    spread = sum((1 - .001 * abs(r)) * np.roll(n, r) for r in range(-6, 7))      # a broad sea outweighs a narrow sky; of equals, the middle one
     mid = edges[int(np.argmax(spread))] + 5
     off = (at - mid + 180) % 360 - 180
     near = np.abs(off) < 60
