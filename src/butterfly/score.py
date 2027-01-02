@@ -171,6 +171,8 @@ def _compute_videos(clips: list[Clip], W: dict) -> None:
         if "luma" in f:
             gates["dark"] = G["dark_penalty"] + (1 - G["dark_penalty"]) * _ramp(f["luma"][:n], G["dark_luma"] - 10, G["dark_luma"] + 10)
             gates["blown"] = 1 - (1 - G["clipped_penalty"]) * _ramp(f["blown"][:n], G["clipped_frac"], G["clipped_frac"] + 0.2)
+        if "covered" in f:                                       # against the clip's usual: a night scene is always half black
+            gates["covered"] = 1 - G["covered_penalty"] * _ramp(f["covered"][:n] - np.median(f["covered"][:n]), G["covered_lo"], G["covered_hi"])
         if "clip_bad" in f:
             under = _ramp(f["underwater"][:n], .3, .7) if "underwater" in f else 0.0
             bad = np.maximum(_ramp(f["clip_bad"][:n], G["clip_bad_start"], G["clip_bad_full"]),

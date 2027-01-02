@@ -1,7 +1,7 @@
 """All tunable settings live here."""
 
 DT = 0.1                 # analysis timeline resolution (s)
-CACHE_VERSION = 21        # bump to invalidate cached analyses
+CACHE_VERSION = 22        # bump to invalidate cached analyses
 OUTPUT_DIR = ".butterfly"  # Butterfly's folder inside the footage folder: cache/ and report/
 PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")  # photos picked up; HEIC needs the photos extra
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")  # video files picked up (case-insensitive); GoPro .LRV are proxies, not clips
@@ -138,7 +138,8 @@ INTEREST_WEIGHTS = {
     # off: on real footage it mostly measures parallax, water and things fixed to the camera (a
     # boat's bow, legs), so it rewarded a boat ride over people floating. Revisit with v0.7 people detection.
     "subject": 0.0,
-    "water": 0.8,        # entering water (wet mic transition), absolute bump
+    "water": 0.0,        # entering water, from GoPro's wet-microphone flag. Off: the flag is on for dry shots from a boat and
+                         # off for clips filmed under water
 }
 
 # ---------------------------------------------------------------- learned ranker (butterfly-train)
@@ -170,6 +171,9 @@ GATES = {
     "dark_penalty": 0.15,
     "clipped_frac": 0.4,      # fraction of blown-out pixels above = overexposed
     "clipped_penalty": 0.5,
+    "covered_lo": 0.38,       # something black in front of the lens: share of the picture, above the clip's usual, where it starts to
+    "covered_hi": 0.55,       # count (shadows, dark rock and sea stay below this) and where the shot is never used
+    "covered_penalty": 0.9,
     "clip_bad_start": 0.45,   # CLIP negative-prompt prob where penalty starts...
     "clip_bad_full": 0.85,    # ...and where it hits the floor below
     "clip_bad_floor": 0.2,

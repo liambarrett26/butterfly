@@ -167,6 +167,30 @@ def subject(rgb: np.ndarray, people=None, grade: dict | None = None) -> tuple[fl
     return salient(rgb)
 
 
+def follow(seen: list, people=None, grade: dict | None = None) -> list:
+    """[[t, x, y]] for the crop to keep in view. seen: [(t, rgb)]. Somebody found in some frames is followed through the
+    others too: a skier far off is often missed for a moment, and the crop shouldn't wander off to the trees meanwhile."""
+    if people is not None:
+        found = [(t, f) for t, f in seen if any(people.boxes(f))]
+        if len(found) * 3 >= len(seen):
+            return [[t, *subject(f, people)] for t, f in found]
+        far = [(t, max(b, key=lambda b: b[2] * b[3])) for t, f in seen if (b := far_off(f, people))]
+        if len(far) * 3 >= len(seen):
+            return [[t, b[0], b[1]] for t, b in far]
+    return [[t, *subject(f, people, grade)] for t, f in seen]
+
+
+def far_off(rgb: np.ndarray, people) -> list[tuple[float, float, float, float]]:
+    """Bodies too small to be found in the whole picture: looked for in six overlapping parts of it. Boxes in 0..1."""
+    h, w = rgb.shape[:2]
+    tw, th, out = int(w * .4), int(h * .571), []
+    for x0 in (0, int(w * .3), w - tw):
+        for y0 in (0, h - th):
+            for x, y, bw, bh in people.boxes(np.ascontiguousarray(rgb[y0:y0 + th, x0:x0 + tw]))[1]:
+                out.append(((x * tw + x0) / w, (y * th + y0) / h, bw * tw / w, bh * th / h))
+    return out
+
+
 def smooth_path(pts: list, dur: float) -> list:
     """Subject samples -> a camera path that holds still, or glides once if the subject really moves."""
     if len(pts) < 2:
@@ -313,14 +337,14 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
     check = people is not None and mode == "fill" and bool(cut.roll or cut.sway or cut.move != "none")
     n = min(max(4, int(cut.dur * 2)), 8) if crops or check else 3
     at = [(k + .5) / n for k in range(n)]
-    frames = sample(path, [cut.start + a * span for a in at], 320 if crops or check else 160)
+    frames = sample(path, [cut.start + a * span for a in at], 1280 if crops else 320 if check else 160)
     if not len(frames):
         return cut
     cut.grade = measure(frames, under)
     if cut.turn == 2:
         frames = frames[:, ::-1, ::-1]
     if crops:
-        cut.focus = smooth_path([[a * cut.dur, *subject(np.ascontiguousarray(f), people, cut.grade)] for a, f in zip(at, frames)], cut.dur)
+        cut.focus = smooth_path(follow([(a * cut.dur, np.ascontiguousarray(f)) for a, f in zip(at, frames)], people, cut.grade), cut.dur)
     if check:
         keep_heads(cut, [(a * cut.dur, _heads(np.ascontiguousarray(f), people)) for a, f in zip(at, frames)], dw, dh, w, h)
     cut.mark = []

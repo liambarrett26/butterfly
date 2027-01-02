@@ -88,6 +88,19 @@ def classic_metrics(frames: np.ndarray, prev_gray: np.ndarray | None):
             "change": change}, gray[-1]
 
 
+def covered(frames: np.ndarray) -> np.ndarray:
+    """0..1 per frame: how much of it is black and blurry while the rest is well lit: a door frame, a sleeve or a bag in front of the lens."""
+    import cv2
+    out = []
+    for f in frames:
+        g = cv2.resize(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY), (160, max(2, round(160 * f.shape[0] / f.shape[1]))), interpolation=cv2.INTER_AREA).astype(np.float32)
+        smooth = cv2.GaussianBlur(np.abs(g - cv2.GaussianBlur(g, (0, 0), 2)), (0, 0), 2) < 2
+        black = (g < 38) & smooth
+        rest = g[~black]
+        out.append(float(black.mean()) if rest.size > .05 * g.size and np.percentile(rest, 60) > 60 else 0.0)
+    return np.array(out, np.float32)
+
+
 def water_colour(frames: np.ndarray) -> np.ndarray:
     """0..1 per frame: does the light look filtered by water? Red is the weakest colour almost everywhere, and
     nothing bright is neutral (above water there is nearly always a cloud, glare or something white)."""
@@ -234,6 +247,7 @@ def analyse_vision(path: Path, scorer: ClipScorer | None, people=None, flipped: 
         m["t"] = times[keep]
         if scorer is not None:
             m.update(scorer.score(frames[keep]))
+        m["covered"] = covered(frames[keep])
         m["underwater"] = water_colour(frames[keep]) * np.clip((m.get("underwater", 1.0) - .4) / .4, 0, 1)
         if people is not None:
             m.update(people.detect(frames[keep]))

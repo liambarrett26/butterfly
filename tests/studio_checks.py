@@ -155,6 +155,16 @@ def engine_checks(tmp: Path) -> dict:
     walk = Clip(Path("a.mp4"), 20.0, datetime(2026, 1, 1), False, 30.0, feats={"semantic": np.full(200, .2), "eventful": np.r_[np.full(100, -.02), np.full(100, .05)]})
     scoring.compute([walk])
     ok["score: something happening beats standing around"] = walk.score[120:180].mean() > 1.5 * walk.score[20:80].mean()
+    from butterfly.vision import covered
+    scene = np.random.default_rng(2).integers(60, 255, (1, 270, 480, 3)).astype(np.uint8)
+    door = scene.copy()
+    door[:, :, :300] = 10
+    share = [float(covered(x)[0]) for x in (scene, door, door * 0)]
+    ok["vision: something black in front of the lens is measured, plain darkness isn't"] = share[0] < .02 and share[1] > .5 and share[2] == 0 or share
+    sweep = lambda usual: Clip(Path("b.mp4"), 20.0, datetime(2026, 1, 1), False, 30.0, feats={"semantic": np.full(200, .2), "covered": np.r_[np.full(120, usual), np.full(30, .6), np.full(50, usual)]})
+    hall, night = sweep(0.0), sweep(.55)
+    scoring.compute([hall, night])
+    ok["score: a covered lens is never picked, a night scene may be"] = bool(hall.q[125:145].max() < .3 and night.q[125:145].min() > .9)
     ok["looks: underwater blue cast is reduced"] = cast[0] / cast[2] > 1.25 * (.35 / 1.1)
     hill = np.empty((1, 90, 160, 3))
     hill[:] = [.52, .53, .55]                                    # snow the way a camera meters it: grey
