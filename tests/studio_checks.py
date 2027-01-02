@@ -18,7 +18,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from butterfly import director, engine, gpmf, journey, logo, looks, proxies, search, soundtrack, stills
+from butterfly import director, engine, gpmf, journey, logo, looks, proxies, search, soundtrack, stills, wings
 from butterfly.cli import score_folder
 from butterfly.photos import analyse_photo
 from butterfly.app import Studio, serve
@@ -616,6 +616,14 @@ def rough_checks(source: Path, tmp: Path) -> dict:
     }
 
 
+def wings_checks() -> dict:
+    """The window's colour comes from the footage: sea is blue, sand is orange, and grey has no say."""
+    flat = lambda *c: np.tile(np.array(c, np.float32), (20, 30, 1))
+    sea, sand = wings.hue(flat(.05, .35, .7)), wings.hue(flat(.85, .6, .3))
+    mostly_sea = np.concatenate([flat(.05, .35, .7)] * 3 + [flat(.85, .6, .3)] + [flat(.5, .5, .5)] * 9)
+    return {"wings: the window takes the footage's main colour": 230 < sea < 275 and 50 < sand < 90 and abs(wings.hue(mostly_sea) - sea) < 12 and wings.hue(flat(.5, .5, .5)) == wings.PLAIN}
+
+
 def web_checks() -> dict:
     """The page can only use what the server lets it: no inline scripts, no other sites."""
     web = Path(director.__file__).parent / "web"
@@ -631,4 +639,4 @@ def studio_checks(clips, folder: Path) -> dict:
     tmp = folder / "studio"
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
-    return {**soundtrack_checks(), **project_checks(), **engine_checks(tmp), **preview_checks(tmp), **director_checks(clips, folder), **journey_checks(tmp), **find_checks(clips), **app_checks(folder, tmp), **rough_checks(folder, tmp), **web_checks()}
+    return {**soundtrack_checks(), **project_checks(), **engine_checks(tmp), **preview_checks(tmp), **director_checks(clips, folder), **journey_checks(tmp), **find_checks(clips), **app_checks(folder, tmp), **rough_checks(folder, tmp), **wings_checks(), **web_checks()}

@@ -68,7 +68,7 @@ browser. In the editor:
   GPS. Coordinates are never written anywhere.
 - **Music** offers five original soundtracks you can listen to first, or your own song.
 - **Colour** offers six looks over automatic correction.
-- **Format** switches between 16:9, 9:16, 1:1 and 4:5; the crop follows the
+- **Shape** switches between 16:9, 9:16, 1:1 and 4:5; the crop follows the
   subject.
 - **Export** writes Full HD or 4K next to your clips, in one or several formats
   at once, never over an earlier export.
@@ -334,7 +334,9 @@ butterfly/
 │   ├── logo.py              the closing mark: LB becomes a glass butterfly
 │   ├── engine.py            the compositor: speed, transitions, titles, sound mix
 │   ├── proxies.py           small copies of 4K clips, for quick previews
-│   ├── app.py, web/         `butterfly-app`: the local editor
+│   ├── app.py, web/         `butterfly-app`: the editor and its engine
+│   ├── mac/                 Butterfly.app: the window, menus and dialogs around it
+│   ├── wings.py             each reel's own butterfly, and its footage's main colour
 │   ├── render.py            the plain v0.9 render (`--classic`, `--days`)
 │   ├── colour.py            one colour format for every cut: HDR to SDR, range, photo profiles
 │   └── report.py            HTML report and timelines
@@ -549,7 +551,8 @@ Design: [docs/design/any-footage.md](docs/design/any-footage.md#part-2-photos-v0
 ## Changelog
 
 - **Unreleased**
-  - The app: `butterfly-app` opens a local editor with a live preview, a real
+  - Butterfly.app: a Mac app around the editor, built by `butterfly-app --install`.
+  - The editor: a live preview, a real
     timeline, a gallery of moments to swap in, undo, and export.
   - Styled reels by default: `--style`, `--look`, `--vibe`, `--aspect`,
     `--title`, `--take`. The old plain edit is `--classic`.
