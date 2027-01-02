@@ -143,14 +143,20 @@ def _warmest(x: np.ndarray) -> tuple[float, float]:
     return float((s * x_).sum() / s.sum() / w), float((s * y).sum() / s.sum() / h)
 
 
-def subject(rgb: np.ndarray, people=None, grade: dict | None = None) -> tuple[float, float]:
+def subject(rgb: np.ndarray, people=None, grade: dict | None = None, room: float = 1.0) -> tuple[float, float]:
     """Centre of interest in 0..1: faces first, then bodies, then objects, then whatever stands out.
 
-    grade: the cut's measured colour correction; things are easier to find with it applied."""
+    grade: the cut's measured colour correction; things are easier to find with it applied.
+    room: share of the picture's width that the crop shows. Faces that don't fit in it together aren't averaged, which
+    would cut through both: the biggest is kept whole."""
     if people is not None:
         faces, bodies = people.boxes(rgb)
         big = max((b[2] * b[3] for b in faces), default=0)
         faces = [b for b in faces if b[2] * b[3] > .25 * big]       # ignore passers-by behind a selfie
+        if len(faces) > 1 and room < 1:
+            l, r = min(b[0] - .6 * b[2] for b in faces), max(b[0] + .6 * b[2] for b in faces)
+            b = max(faces, key=lambda b: b[2] * b[3])
+            return (float((l + r) / 2), float(np.mean([f[1] for f in faces]))) if r - l <= room else (float(b[0]), float(b[1]))
         for group in (faces, bodies):
             if group:
                 a = np.array(group)
@@ -168,13 +174,13 @@ def subject(rgb: np.ndarray, people=None, grade: dict | None = None) -> tuple[fl
     return salient(rgb)
 
 
-def follow(seen: list, people=None, grade: dict | None = None) -> list:
+def follow(seen: list, people=None, grade: dict | None = None, room: float = 1.0) -> list:
     """[[t, x, y]] for the crop to keep in view. seen: [(t, rgb)]. Somebody found in some frames is followed through the
     others too: a skier far off is often missed for a moment, and the crop shouldn't wander off to the trees meanwhile."""
     if people is not None:
         found = [(t, f) for t, f in seen if any(people.boxes(f))]
         if len(found) * 3 >= len(seen):
-            return [[t, *subject(f, people)] for t, f in found]
+            return [[t, *subject(f, people, None, room)] for t, f in found]
         far = [(t, max(b, key=lambda b: b[2] * b[3])) for t, f in seen if (b := far_off(f, people))]
         if len(far) * 3 >= len(seen):
             return [[t, b[0], b[1]] for t, b in far]
@@ -359,7 +365,7 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
     if cut.turn == 2:
         frames = frames[:, ::-1, ::-1]
     if crops:
-        cut.focus = smooth_path(follow([(a * cut.dur, np.ascontiguousarray(f)) for a, f in zip(at, frames)], people, cut.grade), cut.dur)
+        cut.focus = smooth_path(follow([(a * cut.dur, np.ascontiguousarray(f)) for a, f in zip(at, frames)], people, cut.grade, w / dw), cut.dur)
     if check:
         keep_heads(cut, [(a * cut.dur, _heads(np.ascontiguousarray(f), people)) for a, f in zip(at, frames)], dw, dh, w, h)
     cut.mark = []
