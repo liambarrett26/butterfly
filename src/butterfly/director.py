@@ -263,6 +263,29 @@ def _lost(cut: Cut, heads: list, iw: int, ih: int, w: int, h: int) -> float:
     return gone / total if total else 0.0
 
 
+def whole_faces(cut: Cut, seen: list, iw: int, ih: int, w: int, h: int) -> None:
+    """Slide a still crop so that faces are whole: everyone if they fit, otherwise it would rather leave one out than cut
+    through two. seen: [(t, faces)]. The main faces only, not passers-by."""
+    if len(cut.focus) != 1 or not any(f for _, f in seen):
+        return
+    main = []
+    for t, faces in seen:
+        big = max((b[2] * b[3] for b in faces), default=0)
+        main += [(t, (x - .55 * bw, y - .7 * bh, x + .55 * bw, y + .55 * bh), (bw * bh / big) ** .5) for x, y, bw, bh in faces if bw * bh > .25 * big]
+    was = list(cut.focus[0])
+
+    def cost(fx):
+        cut.focus = [[was[0], fx, was[2]]]
+        total = 0.0
+        for t, box, weight in main:
+            out = _lost(cut, [(t, [box])], iw, ih, w, h)
+            total += weight * (out + 1.4 * out * (1 - out))            # half a face is worse than none
+        return total / len(main)
+    now = cost(was[1])
+    best, x = min((cost(was[1] + d) + .15 * abs(d), was[1] + d) for d in np.arange(-.3, .31, .02)) if now > .05 else (now, was[1])
+    cut.focus = [[was[0], round(float(np.clip(x, 0, 1)), 3), was[2]]] if best < now - .04 else [was]
+
+
 def keep_heads(cut: Cut, heads: list, iw: int, ih: int, w: int, h: int) -> None:
     """Ease off the slow zoom, then the levelling, when they would crop someone's head."""
     full = (cut.roll, cut.sway, cut.move)
@@ -290,8 +313,9 @@ def _on_screen(cut: Cut, seen: list, iw: int, ih: int, w: int, h: int, mode: str
     boxes = []
     for t, (faces, bodies) in seen:
         for x, y, bw, bh in faces + bodies:
-            near = .35 if (x, y, bw, bh) in faces else .05
-            c = np.array([[x - bw * (.5 + near), y - bh * (.5 + near)], [x + bw * (.5 + near), y + bh * (.5 + near)]])
+            face = (x, y, bw, bh) in faces
+            near, above = (.35, .7) if face else (.05, .05)        # hair and hats sit above the face that is found
+            c = np.array([[x - bw * (.5 + near), y - bh * (.5 + above)], [x + bw * (.5 + near), y + bh * (.5 + near)]])
             if mode == "fill":
                 m = matrix(*camera(cut, iw, ih, t, 0.0, w, h), w, h)
                 (x0, x1), (y0, y1) = m @ np.stack([c[:, 0] * iw, c[:, 1] * ih, np.ones(2)])
@@ -360,6 +384,8 @@ def finish(cut: Cut, clip: Clip | None, p: Project, people=None) -> Cut:
         frames = frames[:, ::-1, ::-1]
     if crops:
         cut.focus = smooth_path(follow([(a * cut.dur, np.ascontiguousarray(f)) for a, f in zip(at, frames)], people, cut.grade), cut.dur)
+        if people is not None:
+            whole_faces(cut, [(a * cut.dur, people.boxes(np.ascontiguousarray(f))[0]) for a, f in zip(at, frames)], dw, dh, w, h)
     if check:
         keep_heads(cut, [(a * cut.dur, _heads(np.ascontiguousarray(f), people)) for a, f in zip(at, frames)], dw, dh, w, h)
     cut.mark = []

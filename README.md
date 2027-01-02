@@ -389,7 +389,7 @@ done. Fixes and tuning in between are patch releases.
 
 ### Verified
 
-Tested end-to-end on synthetic clips with injected telemetry (161 / 161 checks
+Tested end-to-end on synthetic clips with injected telemetry (162 / 162 checks
 passing, also in CI):
 
 | Situation | Expected | Result |

@@ -297,6 +297,14 @@ def director_checks(clips, folder: Path) -> dict:
                     apart.append(min(a.start + engine.source_span(a), b.start + engine.source_span(b)) - max(a.start, b.start) < .3)
     someone = type("P", (), {"boxes": lambda self, rgb: ([], [(.5, .55, .3, .3)])})()
     low = director.title_height(Project(str(folder), [Cut("x")], title="Trip", subtitle="today"), director._on_screen(Cut("x", fit="fit"), [(0, someone.boxes(None))], 1280, 720, 1280, 720, "fit"), 1280, 720)
+    two = Cut("x", dur=2, focus=[[0.0, .40, .5]])                  # a selfie: the bigger face pulled the crop off the smaller one
+    director.whole_faces(two, [(t, [(.38, .5, .13, .25), (.55, .5, .09, .17)]) for t in (.5, 1.5)], 3414, 1920, 1080, 1920)
+    half = 1080 / 3414 / 2
+    both = two.focus[0][1] - half < .32 and two.focus[0][1] + half > .595
+    apart2 = Cut("x", dur=2, focus=[[0.0, .5, .5]])                # too far apart for the crop: one of them, whole
+    director.whole_faces(apart2, [(1.0, [(.34, .5, .12, .22), (.66, .5, .12, .22)])], 3414, 1920, 1080, 1920)
+    one = apart2.focus[0][1]
+    alone = min(abs(one - .34), abs(one - .66)) < half - .06
     whole = director.make(clips, folder, length=45, style="sunny", fill=True).total
     album = folder / "album"
     album.mkdir(exist_ok=True)
@@ -318,6 +326,7 @@ def director_checks(clips, folder: Path) -> dict:
         "director: no moment shown twice, never past a clip's end": all(apart) and all(inside),
         "director: never uses the drop": all(safe),
         "director: locked cuts survive a change of style": kept,
+        "director: an upright crop keeps both faces of a pair, or one of them whole": both and alone,
         "director: another take shows other moments": fresh >= 1,
         "director: every locked cut stays when the reel is made shorter": everyone,
         "director: changing one cut leaves the others alone": others < .16 or others,
