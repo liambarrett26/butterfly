@@ -113,7 +113,8 @@ def draw(img: np.ndarray, u: float, x: float = .5, y: float = .5) -> np.ndarray:
     mx, my = x * w, y * h
     x0, x1 = max(int(mx - size * .78) - pad, 0), min(int(mx + size * .78) + pad, w)
     y0, y1 = max(int(my - size * .82) - pad, 0), min(int(my + size * .62) + pad, h)
-    out = cv2.convertScaleAbs(img, alpha=1 - .10 * shown)              # the shot steps back a little
+    glare = float(np.clip((cv2.resize(img[y0:y1, x0:x1], (16, 16), interpolation=cv2.INTER_AREA).mean() / 255 - .5) / .3, 0, 1))   # snow, bright sky
+    out = cv2.convertScaleAbs(img, alpha=1 - (.10 + .14 * glare) * shown)      # the shot steps back a little, more when it would swallow the glass
     under = out[y0:y1, x0:x1].astype(np.float32)
     rh, rw = under.shape[:2]
 
@@ -122,12 +123,13 @@ def draw(img: np.ndarray, u: float, x: float = .5, y: float = .5) -> np.ndarray:
     for p, t in lines:
         q = ((p * size + [mx - x0, my - y0]) * k * 16).round().astype(np.int32)
         cv2.polylines(mask, [q.reshape(-1, 1, 2)], False, 255, max(int(round(thick * t * k)), 1), cv2.LINE_AA, 4)
-    out[y0:y1, x0:x1] = glass(under, mask, thick, shown, k)
+    out[y0:y1, x0:x1] = glass(under, mask, thick, shown, k, glare)
     return out
 
 
-def glass(under: np.ndarray, mask: np.ndarray, thick: float, shown: float = 1.0, k: int = 1) -> np.ndarray:
-    """Clear glass in the shape of mask (uint8, k times finer than the picture) over `under` (BGR float32). thick: of its strokes, px."""
+def glass(under: np.ndarray, mask: np.ndarray, thick: float, shown: float = 1.0, k: int = 1, glare: float = 0.0) -> np.ndarray:
+    """Clear glass in the shape of mask (uint8, k times finer than the picture) over `under` (BGR float32). thick: of its strokes, px.
+    glare: 0..1, how near white the picture is: the rim and the shadow deepen with it."""
     import cv2
     rh, rw = under.shape[:2]
     deep = cv2.distanceTransform((mask > 127).astype(np.uint8), cv2.DIST_L2, 5)
@@ -152,13 +154,13 @@ def glass(under: np.ndarray, mask: np.ndarray, thick: float, shown: float = 1.0,
     nx, ny = gx / 1.6, gy / 1.6                                        # light from the upper left, and its echo opposite
     lit = np.clip(nx * .55 + ny * .83, 0, 1) ** 2.2 * 235 + np.clip(-nx * .55 - ny * .83, 0, 1) ** 3 * 120
     bright = _blur(cv2.transform(under, np.full((1, 3), 1 / 3, np.float32)), thick * .6) / 255    # over a bright picture the rim shows by its shade
-    shade = np.clip(steep / 1.6, 0, 1) ** 1.5 * (1 - d) * (.16 + .34 * bright)
+    shade = np.clip(steep / 1.6, 0, 1) ** 1.5 * (1 - d) * (.16 + .34 * bright + .25 * glare)
     glass = glass * (1 - shade)[..., None]
     lit = np.clip(lit / 235 + .22 * np.clip(steep / 1.6, 0, 1) ** 4, 0, .95)[..., None]
     glass = glass + (255 - glass) * lit
 
     drop = np.clip(_blur(a, thick * .42), 0, 1)
     drop = cv2.warpAffine(drop, np.float32([[1, 0, 0], [0, 1, thick * .22]]), (rw, rh), borderMode=cv2.BORDER_REPLICATE)
-    base = under * (1 - .34 * shown * drop)[..., None]
+    base = under * (1 - (.34 + .24 * glare) * shown * drop)[..., None]
     a = (a * shown)[..., None]
     return np.clip(base * (1 - a) + glass * a + .5, 0, 255).astype(np.uint8)

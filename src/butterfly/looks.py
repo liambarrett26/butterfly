@@ -39,6 +39,12 @@ def measure(frames: np.ndarray, underwater: float | None = None) -> dict:
         sunlit = x[pale & (y >= np.percentile(y[pale], 70)) & (x.max(1) < .99)]
         ref = ref + (sunlit.mean(0) - ref) * snow if len(sunlit) > 20 else ref
     wb = np.clip((ref.mean() / np.maximum(ref, .02)) ** .35, .93, 1.07)
+    if snow:                                                    # warm or blue light on snow is real, pink or green never is: take that out whole
+        r, gr, b = np.log(np.maximum(ref, .02))
+        tint = gr - (r + b) / 2
+        warm = (r - b) * .35 / 2
+        true = np.exp([tint / 3 - warm, -2 * tint / 3, tint / 3 + warm])
+        wb = wb + (np.clip(true, .88, 1.12) - wb) * snow
     lo, top, med = (float(np.percentile(y, p)) for p in (1, 99, 50))
     sea = {k: [round(float(v), 4) for v in np.percentile(x, p, axis=0)] for k, p in (("wlo", 3), ("wmid", 50), ("whi", 97))} if water > .02 else {}
     return {**sea, "mean": [round(float(v), 4) for v in mean], "wb": [round(float(v), 4) for v in wb],
