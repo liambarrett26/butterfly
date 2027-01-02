@@ -56,7 +56,13 @@ const reasons = why => [...new Set((why || "").split(", ").map(x => WORDS[x.spli
 const total = () => P ? P.cuts.reduce((s, c) => s + c.dur, 0) : 0;
 const startOf = i => P.cuts.slice(0, i).reduce((s, c) => s + c.dur, 0);
 const landing = i => startOf(i) + (i ? P.cuts[i].tdur / 2 : 0) + .05;      // just past the way in, where the cut itself shows
-const selected = () => P && P.cuts.find(c => c.id === sel);
+const selected = () => {                                    // a swap undone brings another cut to the same place: that one is meant
+  if (!P || !sel) return undefined;
+  let i = P.cuts.findIndex(c => c.id === sel);
+  if (i < 0 && P.cuts.length) { i = Math.min(selected.at || 0, P.cuts.length - 1); sel = P.cuts[i].id; }
+  selected.at = i;
+  return P.cuts[i];
+};
 const spanOf = c => { // mirrors engine.source_span closely enough for display
   const w = Math.min(.45, c.dur * .4), extra = c.speed * 3 * w / 3;
   return c.dur * c.speed + (c.ramp === "punch" ? 2 : c.ramp === "none" ? 0 : 1) * extra;
