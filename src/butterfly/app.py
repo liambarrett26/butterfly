@@ -1,8 +1,9 @@
 """
-butterfly-app — make and edit a reel in a window of your browser.
+butterfly-app — make and edit a reel.
 
-  butterfly-app                    # choose a folder in the app
-  butterfly-app ~/Movies/GoPro     # start with this one
+  butterfly-app --install          # build Butterfly.app, the Mac app, into ~/Applications
+  butterfly-app                    # or use a browser window instead
+  butterfly-app ~/Movies/GoPro     # the same, starting with this folder
 
 Runs a small server on 127.0.0.1, reachable only from this computer and only with the key in
 the address it opens. Your footage is read in place and never leaves the machine. The edit is
@@ -39,7 +40,7 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 
 from . import config as C
-from . import director, journey, looks
+from . import director, journey, looks, wings
 from .engine import Cancelled, FrameCache, info_of, light, music_for, render_project, render_still, source_span
 from .proxies import Proxies
 from .project import ASPECTS, LETTERING, LOOKS, RAMPS, STYLES, TRANSITIONS, Cut, Project, set_aside
@@ -137,6 +138,7 @@ class Studio:
         self.skipped: list[str] = []                     # files that could not be read
         self.finished = 0                                # exports completed so far
         self.inside: list[str] = []                      # folders with videos, inside one that has none
+        self.hue = wings.PLAIN                           # the colour the footage has most of
         self.trip: dict = {}                             # distance, top speed and heights, once measured
         self.stills: list[str] = []
         self.samples = Path(tempfile.mkdtemp(prefix="butterfly_samples_"))
@@ -146,7 +148,6 @@ class Studio:
         self.stale: dict[str, bool] = {}                 # cuts to measure again: id -> from scratch?
         self.thumb_slots = threading.Semaphore(4)
         self.proxies = Proxies(lambda: bool(self.job["kind"] or self.queue))
-        self.seen = time.monotonic()                     # when the window last asked for anything
         threading.Thread(target=self._work, daemon=True).start()
 
     # ---------------------------------------------------------------- jobs
@@ -218,6 +219,7 @@ class Studio:
             self.folder, self.clips, self.moments, self.project, self.draft_rev, self.exported = path, [], [], None, -1, ""
             self.files, self.done, self.trip = [f.name for f in [*files, *photos]], [], {}
             self.skipped, self.make_opts, self.shown = [], {}, []
+            self.hue = wings.read(path).get("hue", wings.PLAIN)
         self._load_models()
         scorer, tag, tagger, people = self.models
         clips = analyse_folder(path, files, scorer, tag, False, True, photos, tagger, people, progress=self.tell, seen=self.done.append, skipped=self.skipped)
@@ -424,11 +426,10 @@ class Studio:
         with self.lock:
             if rev == self.rev:
                 self.draft_rev = rev
-        best = max((c for c in p.cuts if (folder / c.source).is_file()), key=lambda c: c.score, default=p.cuts[0])       # the picture for the first screen
-        try:
-            shutil.copyfile(self.look(best.source, best.start + source_span(best) / 2, p.look), folder / C.OUTPUT_DIR / "cover.jpg")
-        except (OSError, ValueError):
-            pass
+        drawn = wings.make(folder, p)                    # the reel's own butterfly, for the first screen
+        with self.lock:
+            if folder == self.folder:
+                self.hue = drawn.get("hue", self.hue)
 
     def _do_export(self, res: int, aspects: list[str] | None = None) -> None:
         with self.lock:
@@ -565,11 +566,10 @@ class Studio:
     # ---------------------------------------------------------------- what the window shows
 
     def state(self) -> dict:
-        self.seen = time.monotonic()
         with self.lock:
             p = self.project
             d = {"folder": str(self.folder) if self.folder else "", "job": self.job, "queued": [q[0] for q in self.queue], "error": self.error,
-                 "rev": self.rev, "draft": self.draft_rev, "exported": self.exported, "exports": self.exports, "trip": self.trip, "skipped": self.skipped, "inside": self.inside, "short": p.asked if p else 0, "finished": self.finished, "moments": len(self.moments),
+                 "rev": self.rev, "draft": self.draft_rev, "exported": self.exported, "exports": self.exports, "trip": self.trip, "skipped": self.skipped, "inside": self.inside, "short": p.asked if p else 0, "finished": self.finished, "moments": len(self.moments), "hue": self.hue,
                  "project": p.to_dict() if p else None}
         if not p:
             d["files"], d["done"] = self.files, list(self.done)
@@ -659,12 +659,13 @@ def recent_cards() -> list[dict]:
     """The folders on the first screen, with enough about each edit to recognise it."""
     out = []
     for i, r in enumerate(recents()):
-        d = {"path": r, "name": Path(r).name, "cover": False}
+        d = {"path": r, "name": Path(r).name}
         try:
             f = Path(r) / C.OUTPUT_DIR / "project.json"
             p = Project.load(f)
-            d |= {"title": p.title, "style": STYLES[p.style]["label"], "length": round(p.total, 1), "aspect": p.aspect, "at": f.stat().st_mtime,
-                  "cover": (Path(r) / C.OUTPUT_DIR / "cover.jpg").is_file()}
+            d |= {"title": p.title, "style": STYLES[p.style]["label"], "length": round(p.total, 1), "aspect": p.aspect, "at": f.stat().st_mtime, "cuts": len(p.cuts), "clips": len({c.source for c in p.cuts})}
+            w = wings.read(Path(r))
+            d |= {"hue": w.get("hue", wings.PLAIN), "shots": w.get("n", min(len(p.cuts), wings.MOST))}
         except (OSError, ValueError, TypeError, KeyError):
             pass
         out.append({**d, "i": i})
@@ -683,7 +684,7 @@ def choose(what: str) -> str:
 
 
 OPTIONS = {
-    "styles": {k: {"label": v["label"], "about": v["about"], "look": v["look"], "vibe": v["vibe"]} for k, v in STYLES.items()},
+    "styles": {k: {"label": v["label"], "about": v["about"], "look": v["look"], "vibe": v["vibe"], "pace": v["pace"]} for k, v in STYLES.items()},
     "looks": list(LOOKS), "aspects": list(ASPECTS), "transitions": list(TRANSITIONS), "ramps": list(RAMPS), "gauges": journey.GAUGES, "lettering": {k: k.capitalize() for k in LETTERING},
     "vibes": {k: {"label": v["label"], "about": v["about"]} for k, v in VIBES.items()},
 }
@@ -770,7 +771,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/":
                 return self._file(WEB / "app.html", "text/html; charset=utf-8")
-            if u.path in ("/app.js", "/app.css", "/logo.svg"):
+            if u.path in ("/app.js", "/wings.js", "/app.css", "/logo.svg"):
                 return self._file(WEB / u.path[1:])
             if u.path == "/api/state":
                 return self._json(st.state())
@@ -786,8 +787,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._file(st.look(q.get("source", ""), float(q.get("t", 0)), q.get("look", "")), "image/jpeg", True)
             if u.path == "/sample":
                 return self._file(st.sample(q.get("vibe", "")), "audio/mp4", True)
-            if u.path == "/cover":
-                return self._file(Path(recents()[int(q.get("i", 0))]) / C.OUTPUT_DIR / "cover.jpg", "image/jpeg")
+            if u.path == "/wings":
+                folder = Path(recents()[int(q.get("i", 0))])
+                if not wings.read(folder):               # a reel from before reels had wings
+                    wings.make(folder, Project.load(folder / C.OUTPUT_DIR / "project.json"))
+                return self._file(folder / C.OUTPUT_DIR / "wings.jpg", "image/jpeg")
+            if u.path == "/names.ttf":
+                return self._file(WEB.parent / "assets" / "OldStandard-Italic.ttf", "font/ttf", True)
             if u.path == "/exported.mp4" and st.exports:
                 return self._file(Path(st.exports[min(max(int(q.get("i", 0)), 0), len(st.exports) - 1)]), "video/mp4")
             if u.path == "/api/wave":
@@ -810,7 +816,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception:                                # noqa: BLE001
             traceback.print_exc()
-            self._json({"error": "Something went wrong with that. The details are in the Terminal window."}, 500)
+            self._json({"error": "Something went wrong with that. The details are in Butterfly's log."}, 500)
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -871,7 +877,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception:                                # noqa: BLE001 - the window should say something, not lose the line
             traceback.print_exc()
-            self._json({"error": "Something went wrong with that. The details are in the Terminal window."}, 500)
+            self._json({"error": "Something went wrong with that. The details are in Butterfly's log."}, 500)
 
 
 def serve(studio: Studio, port: int = 0) -> tuple[ThreadingHTTPServer, str]:
@@ -884,45 +890,86 @@ def serve(studio: Studio, port: int = 0) -> tuple[ThreadingHTTPServer, str]:
 
 
 def app_icon(size: int = 1024):
-    """The LB butterfly on a rounded dark tile, as macOS draws its icons."""
-    from PIL import Image, ImageDraw
+    """The LB butterfly with footage colours in its wings, on a pale tile, as macOS draws its icons."""
+    from PIL import Image, ImageChops, ImageDraw
     from . import logo
     k, pad = 2, .098                                     # drawn at twice the size; the margin Apple's icons have
     n = size * k
-    im = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
+    ink, ground = (21, 32, 27, 255), ((244, 247, 242), (211, 220, 211))
+    wash = np.linspace(0, 1, n)[:, None, None] * (np.array(ground[1]) - ground[0]) + ground[0]
+    im = Image.fromarray(np.broadcast_to(wash, (n, n, 3)).astype(np.uint8)).convert("RGBA")
+    tile = Image.new("L", (n, n), 0)
     a, b = int(pad * n), int((1 - pad) * n)
-    d.rounded_rectangle((a, a, b, b), radius=int(.185 * n), fill=(27, 30, 34, 255))
+    ImageDraw.Draw(tile).rounded_rectangle((a, a, b, b), radius=int(.185 * n), fill=255)
+    scale, mid = .47 * n, np.array([n / 2, n * .54])
+    lift = np.tan(np.radians(10))
+    lobes = [logo.BOWLS[25 + 28:], logo.BOWLS[:25 + 28]]           # upper and lower bow
+    # sea and sky, sun and sand, snow, forest: three cells to a wing, as in the app
+    paints = {(1, 0): ("#1f6fb5", "#7fc4e8", "#f6c445"), (-1, 0): ("#0f8a94", "#9ad8dc", "#f28a4b"),
+              (1, 1): ("#3f7d4e", "#a9c46c", "#e9dcc0"), (-1, 1): ("#123f6b", "#3d94c6", "#dfeef5")}
+    d = ImageDraw.Draw(im)
+    veins = []
+    for (side, low), colours in paints.items():
+        p = lobes[low] * [side, 1]
+        p = np.stack([p[:, 0], p[:, 1] - lift * np.abs(p[:, 0])], 1) * scale + mid
+        shape = Image.new("L", (n, n), 0)
+        ImageDraw.Draw(shape).polygon([tuple(mid), *map(tuple, p)], fill=255)
+        start, end = (-90, -10) if not low else (-10, 90)
+        for c, colour in enumerate(colours):
+            t = np.radians([start + (end - start) * (c + e) / 3 for e in (0, .5, 1)])
+            fan = [tuple(mid)] + [(mid[0] + side * n * np.cos(x), mid[1] + n * np.sin(x)) for x in t]
+            wedge = Image.new("L", (n, n), 0)
+            ImageDraw.Draw(wedge).polygon(fan, fill=255)
+            im.paste(Image.new("RGBA", (n, n), colour), (0, 0), ImageChops.multiply(shape, wedge))
+            if c:
+                edge = np.array([mid + np.array([side * np.cos(t[0]), np.sin(t[0])]) * r for r in np.linspace(0, .5 * n, 300)]).astype(int)
+                veins.append([tuple(q) for q in edge if 0 <= q[0] < n and 0 <= q[1] < n and shape.getpixel(tuple(map(int, q)))])
+    for v in veins:
+        d.line(v, fill=ink, width=int(.009 * n))
     lines, _ = logo.strokes(2.05 / logo.SECONDS)               # wings open, before they start to beat
-    scale = .44 * n
     for pts, thick in lines:
-        w = logo.STROKE * thick * scale
-        xy = [(n / 2 + x * scale, n * .535 + y * scale) for x, y in np.asarray(pts)]
-        d.line(xy, fill=(255, 138, 61, 255), width=int(w), joint="curve")
-        for x, y in xy:
-            d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=(255, 138, 61, 255))
+        r = logo.STROKE * .36 * thick * scale / 2
+        pts = np.asarray(pts) * scale + mid
+        along = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])
+        for t in np.arange(0, along[-1] + 2, 2):          # a round pen, moved in steps too small to see
+            x, y = np.interp(t, along, pts[:, 0]), np.interp(t, along, pts[:, 1])
+            d.ellipse((x - r, y - r, x + r, y + r), fill=ink)
+    im.putalpha(tile)
     return im.resize((size, size), Image.Resampling.LANCZOS)
 
 
-def install_launcher() -> Path:
-    """A double-clickable Butterfly.app in ~/Applications that runs this installation."""
+def install_app(where: Path | None = None) -> Path:
+    """Build Butterfly.app, a Mac app around this installation, into ~/Applications."""
     if platform.system() != "Darwin":
-        sys.exit("The launcher needs macOS")
+        sys.exit("The Mac app needs macOS")
     import plistlib
-    import shlex
-    app = Path.home() / "Applications" / "Butterfly.app"
-    mac = app / "Contents" / "MacOS"
-    mac.mkdir(parents=True, exist_ok=True)
-    path = os.pathsep.join(dict.fromkeys([str(Path(shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg").parent), "/usr/bin", "/bin"]))
-    run = mac / "Butterfly"
-    run.write_text(f"#!/bin/sh\nexport PATH={shlex.quote(path)}\nexec {shlex.quote(sys.executable)} -m butterfly.app --quit-when-closed\n")
-    run.chmod(0o755)
-    art = app / "Contents" / "Resources"
-    art.mkdir(exist_ok=True)
-    app_icon().save(art / "Butterfly.icns")
-    (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
-        "CFBundleName": "Butterfly", "CFBundleExecutable": "Butterfly", "CFBundleIdentifier": "local.butterfly.app",
-        "CFBundlePackageType": "APPL", "CFBundleIconFile": "Butterfly", "LSUIElement": True, "CFBundleShortVersionString": "1.0"}))
+    if subprocess.run(["xcrun", "--find", "swiftc"], capture_output=True).returncode:
+        sys.exit("Building the app needs Apple's Command Line Tools. Run `xcode-select --install`, then try again.")
+    app = (where or Path.home() / "Applications") / "Butterfly.app"
+    with tempfile.TemporaryDirectory() as td:                  # built aside, so a failed build leaves the old app alone
+        new = Path(td) / "Butterfly.app"
+        mac, art = new / "Contents" / "MacOS", new / "Contents" / "Resources"
+        mac.mkdir(parents=True)
+        art.mkdir()
+        r = subprocess.run(["xcrun", "swiftc", "-O", "-swift-version", "5", "-target", f"{platform.machine()}-apple-macos14.0", "-o", str(mac / "Butterfly"),
+                            str(Path(__file__).parent / "mac" / "Butterfly.swift")], capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f"The app couldn't be built:\n{r.stderr}")
+        app_icon().save(art / "Butterfly.icns")
+        path = os.pathsep.join(dict.fromkeys([str(Path(shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg").parent), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]))
+        from . import __version__
+        (new / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleName": "Butterfly", "CFBundleDisplayName": "Butterfly", "CFBundleExecutable": "Butterfly", "CFBundleIdentifier": "local.butterfly.app",
+            "CFBundlePackageType": "APPL", "CFBundleIconFile": "Butterfly", "CFBundleShortVersionString": __version__, "CFBundleVersion": __version__,
+            "LSMinimumSystemVersion": "14.0", "LSApplicationCategoryType": "public.app-category.video", "NSHighResolutionCapable": True,
+            "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+            "CFBundleDocumentTypes": [{"CFBundleTypeName": "Folder of clips", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate", "LSItemContentTypes": ["public.folder"]}],
+            "ButterflyPython": sys.executable, "ButterflyPath": path}))
+        subprocess.run(["codesign", "--force", "--sign", "-", str(new)], check=True, capture_output=True)
+        app.parent.mkdir(parents=True, exist_ok=True)
+        if app.exists():
+            shutil.rmtree(app)
+        shutil.move(new, app)
     return app
 
 
@@ -932,14 +979,14 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=0, help="default: any free port")
     ap.add_argument("--no-open", action="store_true", help="print the address instead of opening it")
     ap.add_argument("--no-clip", action="store_true", help="skip the vision models (faster, less clever)")
-    ap.add_argument("--install", action="store_true", help="add Butterfly to ~/Applications (macOS), then exit")
-    ap.add_argument("--quit-when-closed", action="store_true", help="stop a few minutes after the window is closed")
+    ap.add_argument("--install", action="store_true", help="build Butterfly.app into ~/Applications (macOS), then exit")
+    ap.add_argument("--with-window", action="store_true", help=argparse.SUPPRESS)      # started by Butterfly.app: stop when its input closes
     args = ap.parse_args()
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             sys.exit(f"{tool} not found — install with `brew install ffmpeg`")
     if args.install:
-        print(f"Installed {install_launcher()}")
+        print(f"Installed {install_app()}")
         return
     st = Studio(args.no_clip)
     srv, url = serve(st, args.port)
@@ -948,10 +995,10 @@ def main() -> None:
     print(f"Butterfly is running at {url}\nCtrl+C stops it.", flush=True)
     if not args.no_open:
         threading.Timer(.3, webbrowser.open, (url,)).start()
-    if args.quit_when_closed:
-        def watch():                                     # an open window asks for news at least once a minute
-            while time.monotonic() - st.seen < 300 or st.job["kind"]:
-                time.sleep(20)
+    if args.with_window:
+        def watch():
+            sys.stdin.buffer.read()                      # held open by the app for as long as it runs
+            st.cancel.set()
             srv.shutdown()
         threading.Thread(target=watch, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))

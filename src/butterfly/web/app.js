@@ -4,7 +4,7 @@ const el = (tag, props = {}, ...kids) => {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
     if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
-    else if (k === "style") Object.assign(e.style, v);
+    else if (k === "style") for (const [n, x] of Object.entries(v)) n.startsWith("--") ? e.style.setProperty(n, x) : e.style[n] = x;
     else if (k in e && k !== "role" && k !== "list") e[k] = v;
     else e.setAttribute(k, v);
   }
@@ -27,7 +27,12 @@ const ICONS = {
 const icon = name => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("class", "ic"); s.setAttribute("aria-hidden", "true"); s.innerHTML = ICONS[name]; return s; };
 const thumb = (c, t, w = 320) => `/thumb?source=${encodeURIComponent(c.source)}&t=${Math.max(0, t).toFixed(1)}&w=${w}`;
 
-let opt, state = {}, P = null, moments = [], sel = null, tab = "style", undo = [], redo = [];
+const shell = window.webkit?.messageHandlers?.butterfly;      // the Mac app around this page, when there is one
+const tell = (kind, more = {}) => shell ? shell.postMessage({kind, ...more}) : Promise.resolve(null);
+if (shell) document.documentElement.classList.add("mac");
+
+// tab: what the settings show (the reel, or the selected cut). drawer: what the footage drawer shows, or "". fact: the line that is open
+let opt, state = {}, P = null, moments = [], sel = null, tab = "reel", drawer = "", fact = "style", undo = [], redo = [];
 let sending = 0, localRev = -1, shownDraft = -1, sendTimer = 0, filter = "all", lastFolder = "";
 const video = $("video");
 
@@ -120,8 +125,8 @@ async function rebase(from, e) {                          // a new take arrived 
 let agreed = null;                                         // the edit as Butterfly last had it
 let lost = false;
 function status() {
-  if (state.job && state.job.kind === "export" && !lost) return;
-  $("status").textContent = lost ? "Not saved. Butterfly has stopped" : sending ? "Saving…" : P && !["draft", "make"].includes(state.job?.kind) ? "Saved" : "";
+  if ($("editor").hidden || state.job && state.job.kind === "export" && !lost) return;
+  $("status").textContent = lost ? "Not saved. Butterfly has stopped" : sending ? "Saving…" : P && state.job?.kind === "make" ? "Cutting your reel…" : P && state.job?.kind === "draft" ? "Updating the preview…" : "";
   $("status").classList.toggle("bad", lost);
 }
 addEventListener("pagehide", () => { if (sending && P) fetch("/api/project", {method: "POST", keepalive: true, headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload())}).catch(() => {}); });
@@ -140,6 +145,12 @@ function removeCut(id) {
   sel = (P.cuts[i] || P.cuts[i - 1]).id;
   render();
 }
+function duplicate() {
+  const c = selected(); if (!c) return;
+  const n = {...clone(c), id: newId()}, i = P.cuts.indexOf(c);
+  reshape(p => p.cuts.splice(i + 1, 0, n)); sel = n.id; render();
+}
+function toggleLock() { const c = selected(); if (c) { change(p => { const x = p.cuts.find(y => y.id === c.id); x.locked = !x.locked; }); drawPane(); } }
 const newId = () => Math.random().toString(16).slice(2, 10).padEnd(8, "0");
 function fromMoment(m, dur) {
   return {source: m.source, kind: m.kind, start: m.start, dur: dur || (m.kind === "photo" ? 2 : Math.min(m.dur, 2.5)), speed: 1, ramp: "none", transition: "cut",
@@ -165,35 +176,41 @@ function useMoment(m, replace) {
 function render(soft) {
   if (!P) return;
   $("undo").disabled = !undo.length; $("redo").disabled = !redo.length;
-  $("folderBtn").replaceChildren(icon("folder"), P.folder.split("/").pop());
-  $("folderBtn").title = P.folder + "\nOpen another folder";
-  for (const b of $("aspect").children) b.setAttribute("aria-pressed", b.dataset.v === P.aspect);
+  $("reelName").textContent = P.title || P.folder.split("/").pop();
+  $("reelName").title = P.folder;
+  tell("edit", {undo: undo.length > 0, redo: redo.length > 0, title: $("reelName").textContent, folder: P.folder, cut: !!selected()});
   drawLane();
   if (!soft) drawPane();
 }
 const gone = c => (state.missing || []).includes(c.source);
-const JOIN = {cut: "", fade: "◐", dip: "●", flash: "✦", whip: "»", whip_up: "⤒", zoom: "⊕", slide: "▸", leak: "☀"};
+// how each join looks between two pictures, 18 wide and 84 high
+const JOIN = {cut: "", fade: '<path d="M0 0H18L0 84H18Z"/>', dip: '<path class="night" d="M0 0H18L9 42L18 84H0L9 42Z"/>', flash: '<path class="sun" d="M0 0H18L9 42L18 84H0L9 42Z"/>',
+  whip: '<path d="M11 0H18L7 84H0Z"/>', whip_up: '<path d="M0 52L9 30L18 52V60L9 38L0 60Z"/><path class="line" d="M9 0V84"/>', zoom: '<path class="line" d="M9 0V33M9 51V84"/><circle class="line" cx="9" cy="42" r="8"/>',
+  slide: '<path d="M4 0L16 42L4 84H0L11 42L0 0Z"/>', leak: '<path class="leak" d="M9 0C20 24 20 60 9 84C-2 60 -2 24 9 0Z"/>'};
 const NAMES = {cut: "Straight cut", fade: "Crossfade", dip: "Dip to black", flash: "Flash", whip: "Whip", whip_up: "Whip up", zoom: "Zoom through", slide: "Slide", leak: "Light leak"};
 const SECTION = {intro: "Intro", build: "Build", main: "Main", break: "Break", final: "Finale", outro: "Outro"};
 function drawLane() {
   const T = total() || 1, pc = x => 100 * x / T + "%";
-  $("ruler").replaceChildren(
-    ...(state.sections || []).map(s => el("div", {className: "sec", textContent: SECTION[s.name] || s.name,
-      style: {left: pc(s.start), width: pc(s.end - s.start), background: `rgba(255,138,61,${.02 + .13 * s.energy})`}})),
-    ...(state.beats || []).filter(b => b < T).map((b, i) => el("div", {className: "b" + (i % 4 ? "" : " d"), style: {left: pc(b)}})));
+  const every = [1, 2, 5, 10, 15, 30, 60].find(s => s / T * $("track").clientWidth > 64) || 60;
+  $("ruler").replaceChildren(...Array.from({length: Math.floor((T - every * .35) / every) + 1}, (_, i) => el("span", {textContent: mmss(i * every), style: {left: pc(i * every)}})));
+  $("sections").replaceChildren(...(state.sections || []).map(s => el("span", {textContent: SECTION[s.name] || s.name, style: {left: pc(s.start), width: pc(s.end - s.start)}})));
   const kids = [];
   let t = 0;
   P.cuts.forEach((c, i) => {
     const e = el("div", {className: "cut" + (c.id === sel ? " sel" : "") + (gone(c) ? " gone" : ""), role: "option", tabIndex: 0, "aria-selected": c.id === sel,
       "aria-label": `Cut ${i + 1}, ${c.source}, ${c.dur.toFixed(1)} seconds`, title: `${gone(c) ? "This clip is missing from the folder\n" : ""}${c.source} at ${mmss(c.start)}${reasons(c.why) ? "\n" + reasons(c.why) : ""}`,
-      style: {left: pc(t), width: `calc(${pc(c.dur)} - 3px)`}},
+      style: {left: pc(t), width: `calc(${pc(c.dur)} - 2px)`}},
       el("div", {className: "tiles"}, ...tiles(c, c.dur / T * $("track").clientWidth)),
-      el("span", {className: "d", textContent: c.dur.toFixed(1) + "s" + (c.speed !== 1 ? ` · ${+c.speed.toFixed(2)}×` : c.ramp !== "none" ? " · ramp" : "")}),
+      el("span", {className: "d" + (c.speed !== 1 || c.ramp !== "none" ? " odd" : ""), textContent: c.dur.toFixed(1) + "s" + (c.speed !== 1 ? ` · ${+c.speed.toFixed(2)}×` : c.ramp !== "none" ? " · ramp" : "")}),
       el("span", {className: "l", textContent: c.text ? "T" : ""}, c.locked ? icon("lock") : null), el("i", {className: "h in", title: "Drag to change where it starts"}), el("i", {className: "h", title: "Drag to change the length"}));
     e.dataset.id = c.id;
     kids.push(e);
-    if (i) kids.push(el("button", {className: "join" + (c.transition === "cut" ? " cutj" : ""), textContent: JOIN[c.transition], title: NAMES[c.transition],
-      "aria-label": `Transition into cut ${i + 1}: ${NAMES[c.transition]}`, style: {left: pc(t)}, onclick: () => { sel = c.id; tab = "cut"; render(); }}));
+    if (i) {
+      const j = el("button", {className: "join" + (c.transition === "cut" ? " cutj" : ""), title: NAMES[c.transition], tabIndex: -1,
+        "aria-label": `Transition into cut ${i + 1}: ${NAMES[c.transition]}`, style: {left: pc(t)}, onclick: () => { sel = c.id; tab = "cut"; render(); }});
+      j.innerHTML = JOIN[c.transition] && `<svg viewBox="0 0 18 84" preserveAspectRatio="none" aria-hidden="true">${JOIN[c.transition]}</svg>`;
+      kids.push(j);
+    }
     t += c.dur;
   });
   const focused = document.activeElement && document.activeElement.classList.contains("cut") ? document.activeElement.dataset.id : null;
@@ -208,7 +225,8 @@ function tiles(c, px) {                                  // frames along a cut, 
 function drawHead() {
   const T = video.duration || total() || 1, w = $("track").clientWidth;
   $("head").style.left = w * clamp(video.currentTime / T, 0, 1) + "px";
-  $("time").textContent = `${mmss(video.currentTime)} / ${mmss(total())}`;
+  const now = mmss(video.currentTime) + " " + mmss(total());
+  if (now !== drawHead.was) { drawHead.was = now; $("time").replaceChildren(el("b", {textContent: mmss(video.currentTime)}), " of " + mmss(total())); }
 }
 function slider(label, v, min, max, step, show, set) {
   const out = el("output", {textContent: show(v)});
@@ -232,7 +250,7 @@ const heightOf = v => metric() ? Math.round(v).toLocaleString("en-GB") + " m" : 
 const farOf = v => (metric() ? v : v * .621371).toFixed(v < 10 ? 1 : 0) + (metric() ? " km" : " miles");
 function trip() {
   const t = state.trip, facts = [["Top speed", speedOf(t.top)], ["Distance", farOf(t.km)], ["Highest", heightOf(t.high)], ["Height range", heightOf(t.high - t.low)]];
-  return el("div", {}, h3("From your GoPro's GPS"),
+  return el("div", {},
     el("div", {className: "facts"}, ...facts.map(([k, v]) => el("div", {}, el("b", {textContent: v}), el("span", {textContent: k})))),
     select("Gauges", P.gauge, opt.gauges, v => change(p => p.gauge = v)),
     select("Units", P.units, {metric: "km/h and metres", imperial: "mph and feet"}, v => { change(p => p.units = v); drawPane(); }),
@@ -241,6 +259,7 @@ function trip() {
 }
 async function versions() {
   const list = await api("/api/versions"), d = $("dlg");
+  d.className = "";
   d.replaceChildren(el("h2", {textContent: "Earlier versions"}), hint(list.length ? "Every time Butterfly remakes the reel, the one before is kept here." : "Nothing yet. When you change style or try another take, the reel you had is kept here."),
     el("div", {className: "vers"}, ...list.map(v => el("button", {onclick: attempt(async () => { d.close(); undo.push(clone(P)); redo = []; await api("/api/restore", {name: v.name}); localRev = -1; tick(); })},
       el("i", {}, ...v.shots.map(c => el("img", {src: thumb(c, c.start + .5, 160), alt: ""}))), el("span", {}, el("b", {textContent: `${v.style} · ${mmss(v.length)} · ${v.aspect}`}), el("small", {textContent: `${ago(v.at)}, ${new Date(v.at * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})}`}))))),
@@ -259,75 +278,96 @@ function audition(k, button) {
   sampler.play().catch(() => { clear(); });
 }
 
-const PANES = {
-  style: ["Style", () => [
-    h3("Style"), hint("Changes the cutting, music, colour and joins together. Locked cuts stay."),
-    el("div", {className: "cards"}, ...Object.entries(opt.styles).map(([k, v], i) => { const c = P.cuts[(i + 1) % P.cuts.length];
-      return el("button", {className: "card pic", "aria-pressed": k === (making.style || P.style), onclick: () => remake({style: k})}, el("i", {style: {backgroundImage: `url("${lookOf(c, v.look)}")`}}), el("b", {textContent: v.label}), el("span", {textContent: v.about})); })),
-    h3("Length"),
-    el("div", {className: "btns"}, ...[15, 30, 45, 60, 90].map(s => el("button", {textContent: s < 60 ? s + " s" : mmss(s), "aria-pressed": wanted() === s,
-      className: wanted() === s ? "primary" : "", onclick: () => remake({length: s})}))),
-    state.short > total() + 1 && !making.length ? el("div", {className: "note"}, `There are about ${Math.round(total())} seconds of good moments here, so the reel stops there. `,
-      el("button", {className: "small", textContent: `Fill ${mmss(state.short)} anyway`, onclick: () => remake({length: state.short, fill: true})})) : null,
-    state.skipped && state.skipped.length ? el("div", {className: "note"}, `${state.skipped.length} ${state.skipped.length === 1 ? "file" : "files"} couldn't be read and ${state.skipped.length === 1 ? "was" : "were"} left out: ${state.skipped.slice(0, 4).join(", ")}${state.skipped.length > 4 ? "…" : ""}`) : null,
-    el("div", {className: "btns"}, el("button", {title: "Same style, with other good moments, new music and new joins", onclick: () => remake({seed: Math.floor(Math.random() * 1e6)})}, icon("dice"), "Try another take"), el("button", {onclick: attempt(versions)}, "Earlier versions")),
-    h3("Words"),
-    text("Title", P.title, v => change(p => p.title = v, {group: "title"}), "No title"),
-    text("Subtitle", P.subtitle, v => change(p => p.subtitle = v, {group: "sub"}), "No subtitle"),
-    /\p{Extended_Pictographic}/u.test(P.title + P.subtitle) ? hint("Emoji are left out of the video: the title lettering has none.") : null,
-    select("Lettering", P.lettering, {...opt.lettering, auto: "Match the style"}, v => change(p => p.lettering = v)),
-    state.trip && state.trip.clips && (state.trip.top > 2.5 || state.trip.km > .3) ? trip() : null,
-    h3("Ending"),
-    el("label", {className: "check"}, el("input", {type: "checkbox", checked: P.logo, onchange: e => change(p => p.logo = e.target.checked)}), "End with the glass butterfly"),
+// How long the cuts of each style run against each other: the picture of a style is its own rhythm
+const BEAT = [3, 2, 2, 3, 1, 1, 2, 4, 2, 1, 1, 3, 2, 2, 3];
+function rhythm(pace, url) {
+  const n = Math.round(8 / pace ** 2.4), run = BEAT.slice(0, n), all = run.reduce((a, b) => a + b, 0);
+  let at = 0;
+  return el("div", {className: "rhythm"}, ...run.map(w => { const x = at / (all - w) * 100; at += w;
+    return el("i", {style: {flex: w, backgroundImage: `url("${url}")`, backgroundSize: `${all / w * 100}% auto`, backgroundPosition: `${x}% 45%`}}); }));
+}
+const best = () => P.cuts.reduce((a, b) => b.score > a.score && !gone(b) ? b : a);
+const shortName = f => f.split("/").pop().replace(/\.\w+$/, "");
+const FORMATS = {"16:9": "Widescreen", "9:16": "Phone", "1:1": "Square", "4:5": "Feed"};
+// The reel as a list of facts about it. Each opens to change it.
+const REEL = {
+  style: ["Style", () => opt.styles[making.style || P.style].label, () => [
+    el("div", {className: "styles"}, ...Object.entries(opt.styles).map(([k, v]) => { const c = best();
+      return el("button", {"aria-pressed": k === (making.style || P.style), onclick: () => remake({style: k})}, rhythm(v.pace * {clean: 1.06, chill: .94}[k] || v.pace, lookOf(c, v.look)), el("b", {textContent: v.label}), el("span", {textContent: v.about})); })),
+    hint("A style sets the cutting, music, colour and joins together. Locked cuts stay."),
+    el("div", {className: "btns"}, el("button", {title: "Same style, with other good moments, new music and new joins", onclick: () => remake({seed: Math.floor(Math.random() * 1e6)})}, "Another take"), el("button", {onclick: attempt(versions)}, "Earlier versions…")),
   ]],
-  music: ["Music", () => {
+  length: ["Length", () => mmss(total()), () => [
+    el("div", {className: "seg"}, ...[15, 30, 45, 60, 90].map(s => el("button", {textContent: mmss(s), "aria-pressed": wanted() === s, onclick: () => remake({length: s})}))),
+    state.short > total() + 1 && !making.length ? el("div", {className: "note"}, `There are about ${Math.round(total())} seconds of good moments here, so the reel stops there.`,
+      el("button", {textContent: `Fill ${mmss(state.short)} anyway`, onclick: () => remake({length: state.short, fill: true})})) : null,
+  ]],
+  format: ["Shape", () => `${FORMATS[P.aspect]} ${P.aspect}`, () => [
+    el("div", {className: "seg"}, ...opt.aspects.map(a => { const [w, h] = a.split(":").map(Number), k = 13 / Math.max(w, h);
+      return el("button", {title: FORMATS[a], "aria-pressed": a === P.aspect, onclick: () => { change(p => p.aspect = a); drawPane(); }}, el("i", {style: {width: w * k + "px", height: h * k + "px"}}), a); })),
+    el("p", {className: "hint", textContent: "The crop follows whoever is in the picture.", style: {marginTop: "8px"}}),
+  ]],
+  music: ["Music", () => P.music.mode === "none" ? "None" : P.music.mode === "file" ? shortName(P.music.path) : opt.vibes[P.music.vibe].label, () => {
     const m = P.music, mine = m.mode === "file";
     return [
-      h3("Original soundtracks"), hint("Written for this reel, to its exact length, and yours to share."),
-      el("div", {className: "vibes"}, ...Object.entries(opt.vibes).map(([k, v]) => el("div", {className: "vibe" + (m.mode === "original" && m.vibe === k ? " on" : "")},
+      hint("Written for this reel, to its exact length, and yours to share."),
+      el("div", {}, ...Object.entries(opt.vibes).map(([k, v]) => el("div", {className: "vibe" + (m.mode === "original" && m.vibe === k ? " on" : "")},
         el("button", {className: "hear", title: "Hear a few seconds", "aria-label": "Hear " + v.label, onclick: e => audition(k, e.currentTarget)}, icon("play")),
-        el("button", {className: "pick", "aria-pressed": m.mode === "original" && m.vibe === k, onclick: () => { sampler.pause(); reshape(p => Object.assign(p.music, {mode: "original", vibe: k})); drawPane(); }}, el("b", {textContent: v.label}), el("span", {textContent: v.about}))))),
-      el("div", {className: "btns"}, el("button", {disabled: m.mode !== "original", onclick: () => change(p => p.music.seed = Math.floor(Math.random() * 1e6))}, icon("dice"), "New tune"),
-        el("button", {textContent: "No music", className: m.mode === "none" ? "primary" : "", onclick: () => change(p => p.music.mode = "none")})),
-      h3("Your own song"),
-      el("div", {className: "row"}, el("input", {value: mine ? m.path : "", placeholder: "Path to a song", "aria-label": "Song path", onchange: e => song(e.target.value)}),
-        opt.dialog ? el("button", {textContent: "Choose", onclick: attempt(async () => { const r = await api("/api/choose", {what: "song"}); if (r.path) song(r.path); })}) : null),
-      mine ? el("div", {className: "row"}, el("label", {textContent: "Start at (s)"}), el("input", {type: "number", min: 0, step: 1, value: m.start, onchange: e => reshape(p => p.music.start = Math.max(0, +e.target.value || 0))})) : null,
-      h3("Levels"),
+        el("button", {className: "pick", onclick: () => { sampler.pause(); reshape(p => Object.assign(p.music, {mode: "original", vibe: k})); drawPane(); }}, el("b", {textContent: v.label}), el("span", {textContent: v.about[0].toUpperCase() + v.about.slice(1)}))))),
+      el("div", {className: "btns"}, el("button", {disabled: m.mode !== "original", onclick: () => change(p => p.music.seed = Math.floor(Math.random() * 1e6))}, "New tune"),
+        opt.dialog ? el("button", {"aria-pressed": mine, textContent: "Your own song…", onclick: attempt(async () => { const path = await choose("song"); if (path) { song(path); drawPane(); } })}) : null,
+        el("button", {textContent: "No music", "aria-pressed": m.mode === "none", onclick: () => { change(p => p.music.mode = "none"); drawPane(); }})),
+      opt.dialog ? null : el("div", {className: "row"}, el("label", {textContent: "Your song"}), el("input", {value: mine ? m.path : "", placeholder: "Path to a song", "aria-label": "Song path", onchange: e => { song(e.target.value); drawPane(); }})),
+      mine ? el("div", {className: "row"}, el("label", {textContent: "Start at (s)"}), el("input", {type: "number", min: 0, step: 1, value: m.start, "aria-label": "Start at, in seconds", onchange: e => reshape(p => p.music.start = Math.max(0, +e.target.value || 0))})) : null,
       slider("Music", m.volume, 0, 1.5, .05, pct, v => change(p => p.music.volume = v, {group: "mv"})),
       slider("Clip sound", P.clip_audio, 0, 1.5, .05, pct, v => change(p => p.clip_audio = v, {group: "cv"})),
       hint("Music dips by itself for laughter and voices."),
     ];
   }],
-  colour: ["Colour", () => {
-    const c = selected() || P.cuts[0];
+  colour: ["Colour", () => P.look[0].toUpperCase() + P.look.slice(1), () => {
+    const c = selected() || P.cuts[Math.floor(P.cuts.length / 2)];
     return [
-      h3("Look"),
-      el("div", {className: "looks"}, ...opt.looks.map(k => el("button", {className: "look", "aria-pressed": k === P.look, onclick: () => change(p => p.look = k)},
-        el("div", {style: {backgroundImage: `url("${lookOf(c, k)}")`}}), el("span", {textContent: k[0].toUpperCase() + k.slice(1)})))),
+      el("div", {className: "looks"}, ...opt.looks.map(k => el("button", {className: "look", "aria-pressed": k === P.look, onclick: () => { change(p => p.look = k); drawPane(); }},
+        el("div", {style: {backgroundImage: `url("${lookOf(c, k)}")`}}), k[0].toUpperCase() + k.slice(1)))),
       slider("Strength", P.look_amount, 0, 1.5, .05, pct, v => change(p => p.look_amount = v, {group: "look"})),
-      h3("Automatic correction"),
+      slider("Beat kick", P.punch, 0, .12, .005, v => Math.round(v * 1000) / 10 + "%", v => change(p => p.punch = v, {group: "punch"})),
       el("label", {className: "check"}, el("input", {type: "checkbox", checked: P.auto_colour, onchange: e => change(p => p.auto_colour = e.target.checked)}), "Balance every clip"),
       hint("Evens out exposure and white balance, and brings the reds back underwater."),
-      h3("Movement"),
-      slider("Beat kick", P.punch, 0, .12, .005, v => Math.round(v * 1000) / 10 + "%", v => change(p => p.punch = v, {group: "punch"})),
     ];
   }],
+  words: ["Title", () => P.title || "None", () => [
+    text("Title", P.title, v => change(p => p.title = v, {group: "title"}), "No title"),
+    text("Subtitle", P.subtitle, v => change(p => p.subtitle = v, {group: "sub"}), "No subtitle"),
+    /\p{Extended_Pictographic}/u.test(P.title + P.subtitle) ? hint("Emoji are left out of the video: the title lettering has none.") : null,
+    select("Lettering", P.lettering, {...opt.lettering, auto: "Match the style"}, v => change(p => p.lettering = v)),
+  ]],
+  trip: ["GPS", () => state.trip && state.trip.clips && (state.trip.top > 2.5 || state.trip.km > .3) ? speedOf(state.trip.top) + " top speed" : null, () => [trip()]],
+  ending: ["Ending", () => P.logo ? "Glass butterfly" : "Last shot", () => [
+    el("label", {className: "check"}, el("input", {type: "checkbox", checked: P.logo, onchange: e => change(p => p.logo = e.target.checked)}), "End with the glass butterfly"),
+  ]],
+};
+const PANES = {
+  reel: ["Reel", () => [
+    state.skipped && state.skipped.length ? el("div", {className: "note"}, `${state.skipped.length} ${state.skipped.length === 1 ? "file" : "files"} couldn't be read and ${state.skipped.length === 1 ? "was" : "were"} left out: ${state.skipped.slice(0, 4).join(", ")}${state.skipped.length > 4 ? "…" : ""}`) : null,
+    ...Object.entries(REEL).map(([k, [name, now, body]]) => { const v = now(); if (v == null) return null;
+      return el("div", {className: "fact" + (k === fact ? " open" : "")}, el("button", {"aria-expanded": k === fact, onclick: () => { fact = k === fact ? "" : k; drawPane(); }}, el("span", {textContent: name}), el("b", {textContent: v})),
+        k === fact ? el("div", {}, ...body().filter(Boolean)) : null); }),
+  ]],
   cut: ["Cut", () => {
     const c = selected();
     if (!c) return [hint("Click a cut in the timeline to trim it, swap it or change how it joins.")];
     const i = P.cuts.indexOf(c), its = p => p.cuts.find(x => x.id === c.id) || {}, set = (k, v, g) => change(p => its(p)[k] = v, {group: g && g + c.id});
     const m = moments.find(x => x.source === c.source);
     return [
-      h3(`Cut ${i + 1} of ${P.cuts.length}`), hint(`${c.source} · ${mmss(c.start)}`),
+      hint(`${c.source}, from ${mmss(c.start)}`),
       gone(c) ? el("div", {className: "note bad"}, "This clip is no longer in the folder. Put it back, or swap or remove this cut.") : null,
       c.kind === "video" && m ? film(c, i, m.length) : null,
       c.kind === "video" ? hint("Drag the frame to choose the moment.") : null,
       el("div", {className: "btns"},
-        el("button", {onclick: () => { tab = "moments"; render(); }}, icon("swap"), "Swap"),
+        el("button", {onclick: () => { drawer = "moments"; render(); }}, icon("swap"), "Swap"),
         opt.search ? el("button", {title: "Find moments that look like this one", onclick: () => alike(c)}, icon("search"), "More like this") : null,
-        el("button", {title: "A locked cut stays when you change style", onclick: () => { set("locked", !c.locked); drawPane(); }}, icon(c.locked ? "lock" : "open"), c.locked ? "Locked" : "Lock"),
-        el("button", {onclick: () => { const n = {...clone(c), id: newId()}; reshape(p => p.cuts.splice(i + 1, 0, n)); sel = n.id; render(); }}, icon("copy"), "Duplicate"),
+        el("button", {title: "A locked cut stays when you change style", onclick: toggleLock}, icon(c.locked ? "lock" : "open"), c.locked ? "Locked" : "Lock"),
+        el("button", {onclick: duplicate}, icon("copy"), "Duplicate"),
         el("button", {onclick: () => removeCut(c.id)}, icon("bin"), "Remove")),
       slider("Length", c.dur, .5, 8, .1, v => v.toFixed(1) + "s", v => { send.snap = true; set("dur", v, "dur"); }),
       c.kind === "video" ? slider("Speed", c.speed, .25, 4, .05, v => v.toFixed(2) + "×", v => set("speed", v, "speed")) : null,
@@ -347,6 +387,8 @@ const PANES = {
         })}, icon(ic), t))),
     ];
   }],
+};
+const DRAWERS = {
   moments: ["Moments", () => {
     const c = selected(), used = m => P.cuts.some(x => x.source === m.source && (m.kind === "photo" || (x.start < m.start + m.dur * .6 && x.start + spanOf(x) > m.start + m.dur * .4)));
     let list = moments.filter(m => filter === "all" || (filter === "unused" ? !used(m) : m.kind === filter));
@@ -355,7 +397,7 @@ const PANES = {
     if (found) list = found.list;
     return [
       opt.search ? el("form", {className: "find", role: "search", onsubmit: e => { e.preventDefault(); seek(e.target.q.value); }}, icon("search"),
-        el("input", {name: "q", value: found?.q || "", placeholder: "Describe a moment: someone jumping in", "aria-label": "Search your footage", autocomplete: "off"}),
+        el("input", {name: "q", value: found?.q || "", placeholder: "Describe a moment", "aria-label": "Search your footage", autocomplete: "off"}),
         found ? el("button", {type: "button", textContent: "Clear", onclick: () => { found = null; drawPane(); }}) : null) : null,
       found?.q === "" ? hint(list.length ? "Moments that look like the one you chose, closest first." : "Nothing else looks like the one you chose.") : found ? hint(!list.length ? `Nothing here looks like “${found.q}”.` : list[0].close === false ? `Nothing here clearly shows “${found.q}”. These come nearest.` : `Best matches for “${found.q}”, closest first.`) : null,
       hint(c ? `Click to swap it in for cut ${P.cuts.indexOf(c) + 1}. Use + to add it after.` : "Click a moment to add it."),
@@ -365,7 +407,7 @@ const PANES = {
         const e = el("div", {className: "mom" + (used(m) ? " used" : ""), role: "button", tabIndex: 0, title: `${m.source} at ${mmss(m.start)}\n${reasons(m.why)}`, "aria-label": `${m.source} at ${mmss(m.start)}`},
           el("img", {loading: "lazy", src: thumb(m, m.start + m.dur / 2), alt: ""}), el("span", {className: "tag", textContent: m.kind === "photo" ? "Photo" : mmss(m.start)}),
           m.weak ? el("span", {className: "star", textContent: "Weak", title: "Nothing in this clip passed the quality checks. This is the best of it."}) : !found && m.score > .75 * top ? el("span", {className: "star", textContent: "★"}) : null,
-          c ? el("button", {textContent: "+", title: "Add after the selected cut", style: {position: "absolute", right: "4px", top: "4px", padding: "0 8px", zIndex: 3}, onclick: ev => { ev.stopPropagation(); useMoment(m, false); }}) : null);
+          c ? el("button", {className: "add", textContent: "+", title: "Add after the selected cut", onclick: ev => { ev.stopPropagation(); useMoment(m, false); }}) : null);
         const go = () => useMoment(m, !!c);
         e.addEventListener("click", go);
         e.addEventListener("keydown", ev => { if (ev.target === e && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); ev.stopPropagation(); go(); } });
@@ -391,7 +433,7 @@ const PANES = {
   }],
 };
 let shots = null, picked = new Set();
-const loadShots = attempt(async () => { shots = await api("/api/photos"); if (tab === "photos") drawPane(); });
+const loadShots = attempt(async () => { shots = await api("/api/photos"); if (drawer === "photos") drawPane(); });
 const keepShots = attempt(async (b, list) => {
   b.disabled = true; b.textContent = "Saving…";
   try {
@@ -407,7 +449,7 @@ const seek = attempt(async q => {
   found = {q, list: await api("/api/search?q=" + encodeURIComponent(q))};
   drawPane();
 });
-const alike = attempt(async c => { found = {q: "", list: (await api(`/api/search?source=${encodeURIComponent(c.source)}&t=${(c.start + spanOf(c) / 2).toFixed(2)}`)).filter(m => m.source !== c.source || Math.abs(m.start - c.start) > 1)}; tab = "moments"; render(); });
+const alike = attempt(async c => { found = {q: "", list: (await api(`/api/search?source=${encodeURIComponent(c.source)}&t=${(c.start + spanOf(c) / 2).toFixed(2)}`)).filter(m => m.source !== c.source || Math.abs(m.start - c.start) > 1)}; drawer = "moments"; render(); });
 function film(c, i, length) {
   const n = 9, span = Math.min(spanOf(c), length), box = el("div", {className: "film"}, ...Array.from({length: n}, (_, k) => el("i", {style: {backgroundImage: `url("${thumb(c, (k + .5) / n * length, 160)}")`}})));
   const win = el("div", {className: "win", style: {left: 100 * c.start / length + "%", width: 100 * span / length + "%"}});
@@ -424,17 +466,24 @@ function film(c, i, length) {
   });
   return box;
 }
-const spot = id => [...$(id).querySelectorAll("button,input,select,[tabindex]")].indexOf(document.activeElement);
-function drawPane() {
-  const onTab = $("tabs").contains(document.activeElement);
-  $("tabs").replaceChildren(...Object.entries(PANES).map(([k, [name]]) => el("button", {textContent: name, role: "tab", tabIndex: k === tab ? 0 : -1, "aria-selected": k === tab, onclick: () => { tab = k; drawPane(); }})));
-  const top = drawPane.tab === tab ? $("pane").scrollTop : 0, at = spot("pane");
-  $("pane").replaceChildren(...PANES[tab][1]().filter(Boolean));
-  $("pane").scrollTop = top;
-  if (onTab) $("tabs").querySelector("[aria-selected=true]").focus();
-  else if (at >= 0 && drawPane.tab === tab) $("pane").querySelectorAll("button,input,select,[tabindex]")[at]?.focus({preventScroll: true});
-  drawPane.tab = tab;
+const INPUTS = "button,input,select,[tabindex]";
+function fill(box, nav, panes, now, pick) {                 // one of the two panels, keeping its scroll and the focus
+  const onTab = $(nav).contains(document.activeElement), same = fill[box] === now, top = same ? $(box).scrollTop : 0, at = [...$(box).querySelectorAll(INPUTS)].indexOf(document.activeElement);
+  $(nav).replaceChildren(...Object.entries(panes).map(([k, [name]]) => el("button", {textContent: k === "cut" && selected() ? `Cut ${P.cuts.indexOf(selected()) + 1}` : name, role: "tab", tabIndex: k === now ? 0 : -1, "aria-selected": k === now, onclick: () => pick(k)})));
+  $(box).replaceChildren(...panes[now][1]().filter(Boolean));
+  $(box).scrollTop = top;
+  if (onTab) $(nav).querySelector("[aria-selected=true]").focus();
+  else if (at >= 0 && same) $(box).querySelectorAll(INPUTS)[at]?.focus({preventScroll: true});
+  fill[box] = now;
 }
+function drawPane() {
+  fill("pane", "tabs", PANES, tab, k => { tab = k; drawPane(); });
+  const was = $("drawer").hidden;
+  $("drawer").hidden = !drawer;
+  if (drawer) fill("found", "drawerTabs", DRAWERS, drawer, k => { drawer = k; drawPane(); });
+  if (was !== !drawer) tell("drawer", {open: !!drawer});
+}
+const toggleDrawer = (which = "moments") => { drawer = drawer === which ? "" : which; drawPane(); };
 const song = raw => { const path = raw.trim().replace(/^["']|["']$/g, ""); return path && reshape(p => Object.assign(p.music, {mode: "file", path, start: 0})); };
 let making = {};                                            // what was just asked for, until it arrives
 const wanted = () => { const n = making.length || (state.short > total() + 1 ? state.short : total()); return [15, 30, 45, 60, 90].find(s => Math.abs(n - s) < 3); };
@@ -478,7 +527,7 @@ $("track").addEventListener("pointerdown", e => {
   };
   box.onpointerup = box.onpointercancel = () => {
     box.onpointermove = box.onpointerup = box.onpointercancel = null;
-    if (sel !== id || !moved) { sel = id; if (tab !== "moments") tab = "cut"; }
+    if (sel !== id || !moved) { sel = id; tab = "cut"; }
     if (!moved) { video.currentTime = Math.min(landing(i), video.duration || 0); render(); return; }
     if (resize) reshape(p => { if (front && c.kind === "video") p.cuts[i].start = +Math.max(c.start + (c.dur - dur) * c.speed, 0).toFixed(2); p.cuts[i].dur = +dur.toFixed(2); });
     else if (to !== i && to !== i + 1) reshape(p => { const [x] = p.cuts.splice(i, 1); p.cuts.splice(to > i ? to - 1 : to, 0, x); });
@@ -493,11 +542,11 @@ $("ruler").addEventListener("pointerdown", e => {
 const play = () => video.paused ? video.play().catch(() => {}) : video.pause();
 $("play").onclick = play; video.onclick = play;
 const bigPlay = () => $("bigplay").classList.toggle("on", video.paused && video.currentTime < .05);      // only at the start
-video.onplay = video.onpause = () => { $("play").replaceChildren(icon(video.paused ? "play" : "pause")); bigPlay(); if (!video.paused) sampler.pause(); $("play").setAttribute("aria-label", video.paused ? "Play" : "Pause"); };
+video.onplay = video.onpause = () => { $("play").replaceChildren(icon(video.paused ? "play" : "pause")); document.body.classList.toggle("playing", !video.paused); bigPlay(); if (!video.paused) sampler.pause(); $("play").setAttribute("aria-label", video.paused ? "Play" : "Pause"); };
 video.onended = () => { video.currentTime = 0; drawHead(); };      // back to the title, not a black picture
 video.addEventListener("seeked", bigPlay);
 $("bigplay").onclick = play;
-for (const [id, ic] of Object.entries({play: "play", bigplay: "play", undo: "undo", redo: "redo", full: "full", keys: "keys", split: "split", still: "still"})) $(id).replaceChildren(icon(ic));
+for (const [id, ic] of Object.entries({play: "play", bigplay: "play", undo: "undo", redo: "redo", full: "full", split: "split", still: "still"})) $(id).replaceChildren(icon(ic));
 function splitHere() {
   let t = video.currentTime;
   const i = P.cuts.findIndex(c => { if (t < c.dur) return true; t -= c.dur; return false; }), c = P.cuts[i];
@@ -515,11 +564,11 @@ const takeStill = attempt(async () => {
 });
 $("still").onclick = takeStill;
 $("zoom").oninput = () => { const lane = $("lane"), at = video.duration ? video.currentTime / video.duration : 0; $("inner").style.width = $("zoom").value * 100 + "%"; lane.scrollLeft = at * $("inner").clientWidth - lane.clientWidth / 2; drawWave(); drawHead(); clearTimeout(drawLane.later); drawLane.later = setTimeout(drawLane, 180); };
-$("keys").onclick = () => {
-  const d = $("dlg"), rows = {"Space": "Play or pause", "← →": "Previous or next cut", "⌥← ⌥→": "Move the selected cut", "S": "Split the cut at the playhead", "P": "Save the picture as a photo", "Delete": "Remove the selected cut", "⌘Z": "Undo", "⇧⌘Z": "Redo", "F": "Full screen", "?": "This list"};
+function shortcuts() {
+  const d = $("dlg"), rows = {"Space": "Play or pause", "← →": "Previous or next cut", "⌥← ⌥→": "Move the selected cut", "S": "Split the cut at the playhead", "P": "Save the picture as a photo", "Delete": "Remove the selected cut", "⌘Z": "Undo", "⇧⌘Z": "Redo", "M": "Show or hide your footage", "Esc": "Let go of the cut", "F": "Full screen", "?": "This list"};
   d.replaceChildren(el("h2", {textContent: "Keyboard shortcuts"}), el("dl", {className: "keys"}, ...Object.entries(rows).flatMap(([k, v]) => [el("dt", {textContent: k}), el("dd", {textContent: v})])), el("div", {className: "btns"}, el("button", {textContent: "Close", onclick: () => d.close()})));
   d.showModal();
-};
+}
 let wave = [], waveKey = "";
 async function loadWave() {
   const key = JSON.stringify([P.music, total().toFixed(2)]);
@@ -528,18 +577,27 @@ async function loadWave() {
   try { wave = await api("/api/wave"); } catch { wave = []; }
   drawWave();
 }
-function drawWave() {
-  const c = $("wave"), w = c.clientWidth, h = 34, r = devicePixelRatio || 1;
-  c.width = w * r; c.height = h * r;
-  const g = c.getContext("2d"); g.scale(r, r);
-  const n = Math.max(Math.floor(w / 4), 1), vol = P ? Math.min(P.music.volume, 1) : 1;
-  g.fillStyle = "#ff8a3d";
-  for (let i = 0; i < n && wave.length; i++) {
-    const a = Math.floor(i / n * wave.length), b = Math.max(Math.floor((i + 1) / n * wave.length), a + 1), v = Math.max(...wave.slice(a, b)) * vol, y = Math.max(v * (h - 4), 1.5);
-    g.globalAlpha = .3 + .55 * v; g.beginPath(); g.roundRect(i * 4, (h - y) / 2, 2.4, y, 1.2); g.fill();
+function drawWave() {                                       // one shape, like a wing seen edge on, with the beats along its spine
+  const c = $("wave"), w = c.clientWidth, h = 38, r = devicePixelRatio || 1, css = getComputedStyle(document.documentElement), g = c.getContext("2d");
+  c.width = w * r; c.height = h * r; g.scale(r, r);
+  if (!w || !P) return;
+  const n = Math.min(wave.length, Math.floor(w / 3)), vol = Math.min(P.music.volume, 1), mid = h / 2;
+  const at = i => { const a = Math.floor(i / n * wave.length), b = Math.max(Math.floor((i + 1) / n * wave.length), a + 1); return Math.max(.6, wave.slice(a, b).reduce((x, y) => x + y, 0) / (b - a) * vol * (mid - 2)); };
+  const paint = document.createElement("i"); paint.style.color = "var(--trip)"; document.body.append(paint);
+  g.fillStyle = getComputedStyle(paint).color; paint.remove();
+  if (n > 1) {
+    g.beginPath(); g.moveTo(0, mid);
+    for (let i = 0; i < n; i++) g.lineTo((i + .5) * w / n, mid - at(i));
+    g.lineTo(w, mid);
+    for (let i = n - 1; i >= 0; i--) g.lineTo((i + .5) * w / n, mid + at(i));
+    g.fill();
   }
+  g.fillStyle = css.getPropertyValue("color-scheme") && matchMedia("(prefers-color-scheme: dark)").matches ? "#1a201e" : "#eef1ec";
+  const T = total() || 1;
+  (state.beats || []).filter(b => b < T).forEach((b, i) => { const s = i % 4 ? 1.1 : 2; g.beginPath(); g.arc(b / T * w, mid, s, 0, 7); g.fill(); });
 }
-addEventListener("resize", drawWave);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => drawWave());
+addEventListener("resize", () => { if (P && !$("editor").hidden) { drawLane(); drawWave(); } });
 $("full").onclick = () => document.fullscreenElement ? document.exitFullscreen() : $("screen").requestFullscreen();
 (function loop() { if (!$("editor").hidden) drawHead(); requestAnimationFrame(loop); })();
 document.addEventListener("keydown", e => {
@@ -557,16 +615,18 @@ document.addEventListener("keydown", e => {
   if (e.key === " " && e.target.tagName !== "BUTTON") { e.preventDefault(); play(); }
   else if (e.key === "Enter" && e.target.classList.contains("cut")) { sel = e.target.dataset.id; tab = "cut"; render(); }
   else if (e.target.type === "range") return;
-  else if (e.target.getAttribute("role") === "tab" && e.key.startsWith("Arrow")) { e.preventDefault(); const k = Object.keys(PANES); tab = k[(k.indexOf(tab) + (e.key === "ArrowRight" ? 1 : k.length - 1)) % k.length]; drawPane(); }
+  else if (e.target.getAttribute("role") === "tab" && e.key.startsWith("Arrow")) { e.preventDefault(); const next = e.target.nextElementSibling || e.target.previousElementSibling; next?.click(); }
   else if ((e.key === "Backspace" || e.key === "Delete") && i >= 0) { e.preventDefault(); removeCut(sel); }
   else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && P) {
     e.preventDefault();
     const j = clamp(i + (e.key === "ArrowRight" ? 1 : -1), 0, P.cuts.length - 1);
-    sel = P.cuts[j].id; video.currentTime = landing(j); if (tab !== "moments") tab = "cut"; render();
+    sel = P.cuts[j].id; video.currentTime = landing(j); tab = "cut"; render();
   } else if (e.key === "f") $("full").click();
   else if (e.key === "s") splitHere();
   else if (e.key === "p") takeStill();
-  else if (e.key === "?") $("keys").click();
+  else if (e.key === "m") toggleDrawer();
+  else if (e.key === "Escape" && sel) { sel = null; tab = "reel"; render(); }
+  else if (e.key === "?") shortcuts();
 });
 $("undo").onclick = () => travel(undo, redo); $("redo").onclick = () => travel(redo, undo);
 
@@ -577,49 +637,53 @@ const keepExport = x => { exporting = x; try { x ? sessionStorage.setItem("expor
 $("export").onclick = () => {
   const d = $("dlg"), shapes = new Set([P.aspect]);
   let res = 1080;
-  const names = {"16:9": "YouTube and TV", "9:16": "Reels, Shorts, TikTok", "1:1": "Square posts", "4:5": "Instagram feed"};
-  const go = el("button", {className: "primary big", textContent: "Export", onclick: () => { d.close(); keepExport({at: Date.now(), n: state.finished}); attempt(async () => { try { if (sending) await deliver(); await api("/api/export", {res, aspects: opt.aspects.filter(a => shapes.has(a))}); } catch (e) { keepExport(null); throw e; } tick(); })(); }});
+  const names = {"16:9": "TV, YouTube", "9:16": "Reels, TikTok", "1:1": "Square", "4:5": "Instagram"};
+  const go = el("button", {className: "primary", textContent: "Export", onclick: () => { d.close(); keepExport({at: Date.now(), n: state.finished}); attempt(async () => { try { if (sending) await deliver(); await api("/api/export", {res, aspects: opt.aspects.filter(a => shapes.has(a))}); } catch (e) { keepExport(null); throw e; } tick(); })(); }});
   const size = el("p", {className: "hint"});
   const say = () => { const n = shapes.size, mb = total() * (res > 1080 ? 55 : 18) / 8 * n; go.disabled = !n; go.textContent = n > 1 ? `Export ${n} videos` : "Export"; size.textContent = `${mmss(total())}${n > 1 ? " each" : ""}, roughly ${Math.max(Math.round(mb / 5) * 5, 5)} MB${n > 1 ? " in all" : ""}. Saved next to your clips.`; };
-  const pick = (k, label, sub, on, press) => el("button", {className: "opt", "aria-pressed": on, onclick: e => press(e.currentTarget)}, el("b", {textContent: label}), el("span", {textContent: sub}));
-  const quality = [[1080, "Full HD", "Quick to share"], [2160, "4K", "Best on big screens"]];
-  d.replaceChildren(el("h2", {textContent: "Export"}), h3("Formats"),
-    el("div", {className: "opts"}, ...opt.aspects.map(a => pick(a, a, names[a], shapes.has(a), b => { shapes.has(a) ? shapes.delete(a) : shapes.add(a); b.setAttribute("aria-pressed", shapes.has(a)); say(); }))),
-    h3("Quality"),
-    el("div", {className: "opts"}, ...quality.map(([v, t, u]) => pick(v, t, u, v === res, b => { res = v; for (const x of b.parentNode.children) x.setAttribute("aria-pressed", x === b); say(); }))),
-    size, el("div", {className: "btns end"}, el("button", {className: "ghost", textContent: "Cancel", onclick: () => d.close()}), go));
+  const quality = [[1080, "Full HD"], [2160, "4K"]], c = selected() || P.cuts[0];
+  d.className = "";
+  d.replaceChildren(el("h2", {textContent: "Export"}),
+    el("div", {className: "shapes"}, ...opt.aspects.map(a => { const [w, h] = a.split(":").map(Number), k = 62 / Math.max(w, h);
+      return el("button", {className: "shape", "aria-pressed": shapes.has(a), onclick: e => { shapes.has(a) ? shapes.delete(a) : shapes.add(a); e.currentTarget.setAttribute("aria-pressed", shapes.has(a)); say(); }},
+        el("i", {style: {width: w * k + "px", height: h * k + "px", backgroundImage: `url("${lookOf(c, P.look)}")`}}), el("b", {textContent: a}), el("span", {textContent: names[a]})); })),
+    el("div", {className: "row", style: {marginTop: "16px"}}, el("label", {textContent: "Quality"}), el("div", {className: "seg", style: {width: "180px"}}, ...quality.map(([v, t]) => el("button", {textContent: t, "aria-pressed": v === res, onclick: e => { res = v; for (const x of e.currentTarget.parentNode.children) x.setAttribute("aria-pressed", x === e.currentTarget); say(); }})))),
+    size, el("div", {className: "btns end"}, el("button", {textContent: "Cancel", onclick: () => d.close()}), go));
   say(); d.showModal();
 };
 function finished(files) {
   const d = $("dlg"), v = el("video", {src: "/exported.mp4?i=0&v=" + Date.now(), controls: true, playsInline: true});
   video.pause();
-  d.replaceChildren(el("h2", {textContent: files.length > 1 ? `${files.length} videos ready` : "Your video is ready"}), v,
+  d.className = "big";
+  tell("exported", {files, title: P?.title || ""});
+  d.replaceChildren(v,
     files.length > 1 ? el("div", {className: "btns"}, ...files.map((f, i) => el("button", {textContent: f.split("/").pop(), "aria-pressed": i === 0, onclick: e => { for (const b of e.currentTarget.parentNode.children) b.setAttribute("aria-pressed", b === e.currentTarget); v.src = `/exported.mp4?i=${i}&v=${Date.now()}`; v.play().catch(() => {}); }}))) : hint(files[0].split("/").pop()),
-    el("div", {className: "btns end"}, opt.dialog ? el("button", {textContent: "Show in Finder", onclick: () => api("/api/reveal", {})}) : null, el("button", {className: "primary", textContent: "Done", onclick: () => { v.pause(); d.close(); }})));
+    el("div", {className: "btns end"}, opt.dialog ? el("button", {textContent: "Show in Finder", onclick: () => api("/api/reveal", {})}) : null,
+      shell ? el("button", {textContent: "Share…", onclick: e => { const b = e.currentTarget.getBoundingClientRect(); tell("share", {files, x: b.left, y: b.top, w: b.width, h: b.height}); }}) : null, el("button", {className: "primary", textContent: "Done", onclick: () => { v.pause(); d.close(); }})));
   if (!d.open) d.showModal();
 }
 const open_ = attempt(async folder => { homeOpen = false; await api("/api/open", {folder}); P = null; undo = []; redo = []; sel = null; making = {}; localRev = -1; shownDraft = -1; opening = true; tick.error = ""; tick.files = ""; video.pause(); video.removeAttribute("src"); video.load(); await tick(); });
 $("busyBack").onclick = attempt(async () => { await api("/api/close", {}); opening = false; P = null; homeOpen = true; await home(); });
-let opening = false, firstLook = false;
-function reveal() {                                       // the first time a folder becomes a reel, say so and play it
-  firstLook = false;
-  const clips = new Set(P.cuts.map(c => c.source)).size;
-  const card = el("div", {id: "reveal"}, el("svg"), el("b", {textContent: "Your reel is ready"}), el("span", {textContent: `${P.cuts.length} moments from ${clips} ${clips === 1 ? "clip" : "clips"}, ${mmss(total())}`}));
-  card.firstChild.replaceWith(Object.assign(document.createElementNS("http://www.w3.org/2000/svg", "svg"), {innerHTML: '<use href="#mark"/>'}));
-  $("screen").append(card);
-  setTimeout(() => { card.classList.add("gone"); video.currentTime = 0; video.play().catch(() => {}); setTimeout(() => card.remove(), 700); }, 1900);
-}
-$("choose").onclick = attempt(async () => { const r = await api("/api/choose", {what: "folder"}); if (r.path) open_(r.path); });
+let opening = false;
+const choose = async what => shell ? await tell("choose", {what}) : (await api("/api/choose", {what})).path;
+const newReel = attempt(async () => { const path = await choose("folder"); if (path) open_(path); });
 $("openForm").onsubmit = e => { e.preventDefault(); if ($("path").value.trim()) open_($("path").value.trim()); };
+$("footage").onclick = () => toggleDrawer();
 $("folderBtn").onclick = () => { video.pause(); homeOpen = true; home(); };
 let homeOpen = false;
+const hue = h => { if (h === hue.now) return; hue.now = h; document.documentElement.style.setProperty("--h", h); drawWave(); };
 async function home() {
   opt = await api("/api/options");
-  $("choose").hidden = document.querySelector(".or").hidden = !opt.dialog;
-  const cards = opt.recent.map(r => el("div", {className: "reelbox"}, el("button", {className: "off icon", title: "Take off this list. The folder and your reel stay as they are.", "aria-label": `Take ${r.title || r.name} off this list`, textContent: "×", onclick: attempt(async () => { await api("/api/forget", {path: r.path}); await home(); })}), el("button", {className: "reel", title: r.path, onclick: () => { homeOpen = false; P && r.path === P.folder ? tick() : open_(r.path); }},
-    el("i", r.cover ? {style: {backgroundImage: `url("/cover?i=${r.i}&v=${Math.round(r.at)}")`}} : {className: "none"}), el("b", {textContent: r.title || r.name}),
-    el("span", {textContent: r.at ? [r.name !== r.title ? r.name : "", r.style, mmss(r.length), ago(r.at)].filter(Boolean).join(" · ") : "No reel yet"}))));
-  $("recent").replaceChildren(...(cards.length ? [el("h2", {textContent: "Your reels"}), el("div", {className: "reels"}, ...cards)] : []));
+  $("openForm").hidden = opt.dialog || !!shell;
+  const cards = opt.recent.map(r => el("div", {className: "pinned" + (r.shots ? "" : " empty"), style: r.hue == null ? {} : {"--h": r.hue}},
+    el("button", {className: "reel", title: r.path, onclick: () => { homeOpen = false; P && r.path === P.folder ? tick() : open_(r.path); }},
+      Wings.draw(r.shots || 4, r.shots ? {src: `/wings?i=${r.i}&v=${Math.round(r.at)}`, n: r.shots} : null), el("b", {textContent: r.title || r.name}),
+      el("span", {textContent: r.at ? `${r.cuts} ${r.cuts === 1 ? "shot" : "shots"} from ${r.clips} ${r.clips === 1 ? "clip" : "clips"}, ${mmss(r.length)}` : "No reel yet"}), el("span", {textContent: r.at ? `${r.style}, ${ago(r.at)}` : ""})),
+    el("button", {className: "off", title: "Take off this list. The folder and your reel stay as they are.", "aria-label": `Take ${r.title || r.name} off this list`, textContent: "×", onclick: attempt(async () => { await api("/api/forget", {path: r.path}); await home(); })})));
+  const fresh = el("div", {className: "pinned empty"}, el("button", {onclick: () => opt.dialog || shell ? newReel() : $("path").focus()}, Wings.draw(4), el("b", {textContent: cards.length ? "New reel" : "Choose a folder of clips"}),
+    el("span", {textContent: shell ? "Choose a folder, or drop one here" : cards.length ? "From a folder of clips" : "Butterfly watches them and cuts a reel to music"}), cards.length ? null : el("span", {textContent: "Nothing leaves this Mac, and your files are never changed"})));
+  $("recent").className = cards.length < 3 ? "few" : "";
+  $("recent").replaceChildren(fresh, ...cards);
   const near = state.inside || [];                         // a camera card keeps its clips in folders inside folders
   $("inside").hidden = !near.length;
   $("inside").replaceChildren(el("span", {textContent: "Videos found in"}), ...near.map(f => el("button", {textContent: f.split("/").pop(), title: f, onclick: () => open_(f)})));
@@ -632,7 +696,12 @@ const timeLeft = j => {                                    // while the clips ar
   const from = timeLeft.seen.find(x => x.share > 0) || last, spent = (now - from.at) / 1000, left = spent / (j.share - from.share) * (1 - j.share);
   return spent < 12 || j.share - from.share < .01 || left < 20 ? "" : left < 90 ? ", about a minute left" : `, about ${Math.round(left / 60)} minutes left`;
 };
-const show = id => { for (const x of ["home", "busy", "editor"]) $(x).hidden = x !== id; $("projbar").hidden = id !== "editor"; if (id === "editor" && P) { drawLane(); drawWave(); } };
+const show = id => {
+  for (const x of ["home", "busy", "editor"]) $(x).hidden = x !== id;
+  for (const x of ["folderBtn", "footage", "undo", "redo", "export"]) $(x).hidden = id !== "editor";
+  if (id !== "editor") { $("reelName").textContent = id === "home" && opt.recent.length ? "Your reels" : ""; $("status").textContent = ""; document.body.classList.remove("playing"); }
+  tell("screen", {name: id}); if (id === "editor" && P) { drawLane(); drawWave(); }
+};
 
 let ticking = false, again = false, timer;
 async function tick() {
@@ -641,6 +710,7 @@ async function tick() {
   try {
     state = await api("/api/state");
     if (tick.off) { tick.off = lost = false; $("toast").hidden = true; }
+    if (state.folder && $("home").hidden) hue(state.hue);
     const j = state.job, busy = j.kind === "open" || (j.kind === "make" && !P) || (!state.project && state.queued.length);
     if (state.error && state.error !== tick.error) { toast(state.error); if (!state.project || opening) { homeOpen = !!state.project; opening = false; await home(); } }
     tick.error = state.error;
@@ -654,30 +724,31 @@ async function tick() {
       if (fresh || changed) { const typing = document.activeElement && /INPUT|SELECT/.test(document.activeElement.tagName); render(typing); }
       else if (drawLane.beats !== state.beats.length) drawLane();
       const t = JSON.stringify(state.trip); if (t !== tick.trip) { tick.trip = t; if (tab === "style" && !fresh) drawPane(); }
-      drawLane.beats = state.beats.length;
+      if (drawLane.beats !== state.beats.length) drawWave(); drawLane.beats = state.beats.length;
     }
     if (busy || (opening && !state.project)) {
       if (!homeOpen) show("busy");
-      if (j.kind === "open") { undo = []; redo = []; tab = "style"; sel = null; }
+      if (j.kind === "open") { undo = []; redo = []; tab = "reel"; fact = "style"; drawer = ""; sel = null; }
       moments = []; lastFolder = "";
-      if (j.kind === "make") firstLook = true;
-      $("busyBar").parentNode.classList.toggle("wait", j.share < .01);
-      $("busyTitle").textContent = j.kind === "make" ? "Cutting your reel" : "Watching your footage";
-      const files = state.files || [], done = new Set(state.done);
-      if (files.length && tick.files !== files.join()) { tick.files = files.join(); $("reelstrip").replaceChildren(...files.slice(0, 48).map(f => { const i = el("i", {}); i.dataset.f = f; return i; })); }
-      for (const i of $("reelstrip").children) if (done.has(i.dataset.f) && !i.className) { i.className = "in"; i.style.backgroundImage = `url("${thumb({source: i.dataset.f}, 3, 160)}")`; }
-      $("busyBar").style.width = 100 * j.share + "%"; $("busyMsg").textContent = (j.kind === "make" ? j.msg : files.length && done.size ? `${done.size} of ${files.length} watched` : j.msg) + timeLeft(j);
-      const f = /^(?:Watching|Looking at) (.+)$/.exec(j.msg);
-      if (f && f[1] !== tick.seen) { tick.seen = f[1]; $("busyThumb").style.backgroundImage = `url("${thumb({source: f[1]}, 3)}")`; }
+      const files = state.files || [], done = state.done || [];
+      $("busyTitle").textContent = state.folder.split("/").pop();
+      if (tick.files !== files.join()) { tick.files = files.join(); tick.filled = 0; tick.wings = files.length ? Wings.draw(files.length) : null; $("emerging").replaceChildren(tick.wings || Wings.draw(4)); }
+      for (const w = tick.wings; w && tick.filled < done.length; tick.filled++) {      // a cell for every clip watched; with more clips than cells the newest shows
+        const src = thumb({source: done[tick.filled]}, 3, 320), share = w.cells / files.length;
+        if (share <= 1) w.fill(tick.filled % w.cells, src);
+        else for (let i = Math.floor(tick.filled * share); i < Math.floor((tick.filled + 1) * share); i++) w.fill(i, src);
+      }
+      $("emerging").className = j.kind === "make" ? "cutting" : "empty";
+      $("busyMsg").textContent = j.kind === "make" ? "Cutting your reel to music" : files.length && done.length ? `${done.length} of ${files.length} clips watched${timeLeft(j)}` : j.msg || "Opening the folder";
     } else if (!state.project && !state.folder && $("home").hidden) await home();
     const work = ["draft", "make", "export"].includes(j.kind);
-    $("veil").classList.toggle("on", work); $("veilBar").style.width = 100 * j.share + "%";
-    $("veilMsg").textContent = {draft: "Updating preview", make: "Cutting your reel", export: state.draft !== state.rev ? "Exporting. The preview catches up afterwards" : "Exporting"}[j.kind] || "";
     if (!sending && !work) lost = false;
     if (j.kind === "export") {
+      tell("progress", {share: j.share});
       const spent = (Date.now() - exporting?.at) / 1000, left = exporting && j.share > .08 ? spent / j.share * (1 - j.share) : 0;
-      $("status").replaceChildren(`Exporting ${Math.round(100 * j.share)}%` + (left ? `, ${left < 60 ? Math.max(Math.round(left / 5) * 5, 5) + " s" : Math.round(left / 60) + " min"} left ` : " "), el("button", {className: "ghost small", textContent: "Cancel", onclick: () => api("/api/cancel", {})}));
-    } else status();
+      $("status").replaceChildren(`Exporting ${Math.round(100 * j.share)}%` + (left ? `, ${left < 60 ? Math.max(Math.round(left / 5) * 5, 5) + " s" : Math.round(left / 60) + " min"} left ` : " "), el("button", {textContent: "Cancel", onclick: () => api("/api/cancel", {})}));
+    } else { if (tick.exporting) tell("progress", {share: -1}); status(); }
+    tick.exporting = j.kind === "export";
     $("export").disabled = j.kind === "export";
     if (exporting && j.kind !== "export" && !state.queued.includes("export") && Date.now() - exporting.at > 600) {
       const done = state.finished > exporting.n;
@@ -687,8 +758,7 @@ async function tick() {
     if (state.draft >= 0 && state.draft !== shownDraft && P) {
       const at = video.currentTime, playing = !video.paused;
       const first = shownDraft < 0;
-      if (first && firstLook) reveal();
-      shownDraft = state.draft; loadWave();
+            shownDraft = state.draft; loadWave();
       video.src = "/draft.mp4?v=" + state.draft + "-" + Date.now();
       video.onloadedmetadata = () => { video.currentTime = Math.min(first ? 0 : at, Math.max(video.duration - .1, 0)); if (playing) video.play().catch(() => {}); };
     }
@@ -698,11 +768,24 @@ async function tick() {
     timer = setTimeout(tick, 3000);
   } finally { ticking = false; if (again) { again = false; tick(); } }
 }
+// ------------------------------------------------------------------ the Mac app's menus, and its window
+const inText = () => /INPUT|TEXTAREA/.test(document.activeElement?.tagName) && !/range|checkbox/.test(document.activeElement.type);
+const editing = f => () => { if (P && !$("editor").hidden && !$("dlg").open) f(); };
+window.butterfly = {
+  open: path => open_(path), new: () => newReel(), reels: () => { if (!$("editor").hidden) $("folderBtn").click(); },
+  hover: on => $("drop").hidden = !on, wide: on => document.documentElement.classList.toggle("wide", on),
+  undo: () => inText() ? document.execCommand("undo") : editing(() => travel(undo, redo))(), redo: () => inText() ? document.execCommand("redo") : editing(() => travel(redo, undo))(), export: editing(() => { if (!$("export").disabled) $("export").click(); }),
+  play: editing(play), split: editing(splitHere), still: editing(takeStill), duplicate: editing(() => duplicate()), remove: editing(() => { if (selected()) removeCut(sel); }), lock: editing(() => toggleLock()),
+  moments: editing(() => toggleDrawer("moments")), photos: editing(() => toggleDrawer("photos")), take: editing(() => remake({seed: Math.floor(Math.random() * 1e6)})), versions: editing(attempt(versions)), shortcuts,
+  swap: editing(() => { drawer = "moments"; drawPane(); }),
+};
+if (shell) {
+  $("top").addEventListener("mousedown", e => { if (!e.button && !e.target.closest("button,input")) tell(e.detail === 2 ? "zoom" : "drag"); });
+  $("track").addEventListener("contextmenu", e => { const box = e.target.closest(".cut"); e.preventDefault(); if (!box) return; sel = box.dataset.id; tab = "cut"; render(); tell("menu", {x: e.clientX, y: e.clientY, locked: !!selected().locked}); });
+  document.addEventListener("contextmenu", e => { if (!/INPUT/.test(e.target.tagName)) e.preventDefault(); });
+}
 (async () => {
   opt = await api("/api/options");
-  $("aspect").replaceChildren(...opt.aspects.map(a => { const [w, h] = a.split(":").map(Number), k = 13 / Math.max(w, h);
-    return el("button", {title: {"16:9": "Widescreen", "9:16": "Phone, Reels and Shorts", "1:1": "Square", "4:5": "Feed"}[a], onclick: () => change(p => p.aspect = a)}, el("i", {style: {width: w * k + "px", height: h * k + "px"}}), a); }));
-  for (const b of $("aspect").children) b.dataset.v = b.textContent;
   state = await api("/api/state");
   const failed = state.error && !state.project && !state.job.kind && !state.queued.length;
   if (!failed) tick.error = state.error;                   // already shown before this page was loaded

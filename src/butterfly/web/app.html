@@ -3,84 +3,75 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Butterfly</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-<svg hidden aria-hidden="true">
-  <symbol id="mark" viewBox="-76 -84 152 148"><g fill="none" stroke="currentColor" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M0.0 -50.0L0.0 50.0M0.0 50.0L31.0 44.5L37.5 42.5L43.5 39.0L48.7 34.1L52.7 28.2L55.1 21.7L56.0 15.1L55.1 8.8L52.7 3.2L48.7 -1.3L43.5 -4.3L37.5 -5.8L31.0 -5.5L0.0 0.0L37.0 -6.5L43.5 -8.5L49.5 -12.1L54.7 -17.0L58.7 -22.8L61.1 -29.3L62.0 -35.9L61.1 -42.3L58.7 -47.8L54.7 -52.3L49.5 -55.4L43.5 -56.8L37.0 -56.5L0.0 -50.0"/><path transform="scale(-1 1)" d="M0.0 -50.0L0.0 50.0M0.0 50.0L31.0 44.5L37.5 42.5L43.5 39.0L48.7 34.1L52.7 28.2L55.1 21.7L56.0 15.1L55.1 8.8L52.7 3.2L48.7 -1.3L43.5 -4.3L37.5 -5.8L31.0 -5.5L0.0 0.0L37.0 -6.5L43.5 -8.5L49.5 -12.1L54.7 -17.0L58.7 -22.8L61.1 -29.3L62.0 -35.9L61.1 -42.3L58.7 -47.8L54.7 -52.3L49.5 -55.4L43.5 -56.8L37.0 -56.5L0.0 -50.0"/>
-    <path stroke-width="5.5" d="M1.5 -55.0L4.6 -63.7L10.4 -69.9L19.0 -73.5M-1.5 -55.0L-4.6 -63.7L-10.4 -69.9L-19.0 -73.5"/></g></symbol>
-</svg>
 <header id="top">
-  <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg><span>Butterfly</span></div>
-  <div id="projbar" hidden>
-    <button id="folderBtn" class="ghost" title="Open another folder"></button>
-    <div class="seg" id="aspect" role="group" aria-label="Format"></div>
-    <div class="grow"></div>
-    <span id="status" role="status" aria-live="polite"></span>
-    <button id="undo" class="icon" title="Undo (⌘Z)" aria-label="Undo"></button>
-    <button id="redo" class="icon" title="Redo (⇧⌘Z)" aria-label="Redo"></button>
-    <button id="keys" class="icon" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"></button>
+  <div class="side">
+    <button id="folderBtn" class="bare" title="All your reels">Reels</button>
+    <button id="footage" class="bare" title="Everything Butterfly found in this folder (M)">Footage</button>
+  </div>
+  <div id="name"><b id="reelName"></b><span id="status" role="status" aria-live="polite"></span></div>
+  <div class="side end">
+    <button id="undo" class="bare icon" title="Undo (⌘Z)" aria-label="Undo"></button>
+    <button id="redo" class="bare icon" title="Redo (⇧⌘Z)" aria-label="Redo"></button>
     <button id="export" class="primary">Export</button>
   </div>
 </header>
 
 <main id="home">
-  <div class="hero">
-    <svg class="bigmark" aria-hidden="true"><use href="#mark"/></svg>
-    <h1>Your trip, cut to music.</h1>
-    <p>Choose a folder of clips. Butterfly watches all of it, keeps the best moments and composes a soundtrack to fit. Nothing leaves this computer.</p>
-    <form id="openForm"><button type="button" id="choose" class="primary big">Choose a folder</button>
-      <span class="or">or</span>
-      <input id="path" placeholder="Paste a folder path" aria-label="Folder path" spellcheck="false"><button class="ghost">Open</button></form>
-    <div id="inside" hidden></div>
-    <p class="fine">Reads MP4 and MOV video and JPEG, PNG and HEIC photos from any camera or phone. Folders inside the one you choose aren't included. Your files are never changed.</p>
-  </div>
-  <section id="recent" aria-label="Recent reels"></section>
+  <div id="inside" hidden></div>
+  <section id="recent" aria-label="Your reels"></section>
+  <form id="openForm" hidden><input id="path" placeholder="Paste a folder path" aria-label="Folder path" spellcheck="false"><button>Open</button></form>
 </main>
 
 <main id="busy" hidden>
-  <div class="hero">
-    <div class="pulse" id="busyThumb"><svg class="draw" aria-hidden="true"><use href="#mark"/></svg></div>
-    <h2 id="busyTitle">Watching your footage</h2>
-    <div class="bar"><i id="busyBar"></i></div>
-    <p id="busyMsg" aria-live="polite"></p>
-    <div id="reelstrip" aria-hidden="true"></div>
-    <button id="busyBack" class="ghost">Stop and go back</button>
-  </div>
+  <div id="emerging" aria-hidden="true"></div>
+  <h2 id="busyTitle"></h2>
+  <p id="busyMsg" aria-live="polite"></p>
+  <button id="busyBack" class="bare">Stop</button>
 </main>
 
 <main id="editor" hidden>
+  <aside id="drawer" hidden aria-label="Footage">
+    <nav class="pair" id="drawerTabs" role="tablist"></nav>
+    <div id="found"></div>
+  </aside>
   <section id="stage">
     <div id="screen"><video id="video" playsinline preload="auto"></video>
-      <button id="bigplay" aria-label="Play the reel"></button>
-      <div id="veil"><div class="bar"><i id="veilBar"></i></div><span id="veilMsg"></span></div></div>
+      <button id="bigplay" aria-label="Play the reel"></button></div>
     <div id="transport">
-      <button id="play" class="icon" aria-label="Play" title="Play (space)"></button>
-      <span id="time">0:00 / 0:00</span>
-      <button id="split" class="icon" title="Split the cut here (S)" aria-label="Split the cut here"></button>
-      <button id="still" class="icon" title="Save this picture as a photo (P)" aria-label="Save this picture as a photo"></button>
-      <div class="grow"></div>
-      <label class="check"><input type="checkbox" id="snap" checked> Snap cuts to the beat</label>
-      <label class="zoom" title="Zoom the timeline"><span>Zoom</span><input type="range" id="zoom" min="1" max="6" step="0.1" value="1"></label>
-      <button id="full" class="icon" aria-label="Full screen" title="Full screen (F)"></button>
+      <div class="side"><span id="time"></span></div>
+      <button id="play" class="bare icon" aria-label="Play" title="Play (space)"></button>
+      <div class="side end">
+        <button id="split" class="bare icon" title="Split the cut here (S)" aria-label="Split the cut here"></button>
+        <button id="still" class="bare icon" title="Save this picture as a photo (P)" aria-label="Save this picture as a photo"></button>
+        <button id="full" class="bare icon" aria-label="Full screen" title="Full screen (F)"></button>
+      </div>
     </div>
   </section>
-  <aside id="panel">
-    <nav class="tabs" id="tabs" role="tablist"></nav>
+  <aside id="panel" aria-label="Settings">
+    <nav class="pair" id="tabs" role="tablist"></nav>
     <div id="pane"></div>
   </aside>
   <section id="lane"><div id="inner">
     <div id="ruler"></div>
     <div id="track" role="listbox" aria-label="Cuts"></div>
-    <canvas id="wave" height="34" aria-hidden="true"></canvas>
+    <div id="music"><canvas id="wave" aria-hidden="true"></canvas><div id="sections"></div></div>
     <div id="head"></div>
   </div></section>
+  <div id="laneTools">
+    <label class="check" title="Cut points move to the nearest beat"><input type="checkbox" id="snap" checked> Snap to the beat</label>
+    <input type="range" id="zoom" min="1" max="6" step="0.1" value="1" aria-label="Zoom the timeline" title="Zoom the timeline">
+  </div>
 </main>
+<div id="drop" hidden><p>Let go to make a reel from this folder</p></div>
 <div id="toast" role="alert" hidden></div>
 <dialog id="dlg"></dialog>
+<script src="/wings.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

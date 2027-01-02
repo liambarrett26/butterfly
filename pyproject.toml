@@ -42,4 +42,4 @@ version = { attr = "butterfly.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-butterfly = ["assets/*", "web/*"]
+butterfly = ["assets/*", "web/*", "mac/*"]
