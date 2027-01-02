@@ -28,9 +28,25 @@ class AudioTagger:
         self.device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
         self.fe = local_first(lambda: ASTFeatureExtractor.from_pretrained(model_name))
         self.model = local_first(lambda: ASTForAudioClassification.from_pretrained(model_name)).to(self.device).eval()
+        self._trim(torch)
         ids = {v: int(k) for k, v in self.model.config.id2label.items()}
         self.groups = {g: [ids[c] for c in classes if c in ids] for g, classes in C.AUDIO_EVENTS.items()}
         print(f"  audio events: {model_name.split('/')[-1]} on {self.device}", file=sys.stderr)
+
+    def _trim(self, torch) -> None:
+        """Let the model read just a window's own sound. As it comes it expects 10 s, so a 2 s window would be four
+        fifths silence: five times the work, and real wind noise missed. Keeps the position marks of the first 2 s."""
+        cfg, emb = self.model.config, self.model.audio_spectrogram_transformer.embeddings
+        frames = int(C.AUDIO_TAG_WIN_S * 100) + 4
+        rows = (cfg.num_mel_bins - cfg.patch_size) // cfg.frequency_stride + 1
+        cols = (frames - cfg.patch_size) // cfg.time_stride + 1
+        at = emb.position_embeddings.data
+        have = (at.shape[1] - 2) // rows                         # two marks come first that aren't places in the sound
+        if cols >= have:
+            return
+        grid = at[:, 2:].reshape(1, rows, have, -1)[:, :, :cols]
+        emb.position_embeddings = torch.nn.Parameter(torch.cat([at[:, :2], grid.reshape(1, rows * cols, -1)], 1), requires_grad=False)
+        self.fe.max_length = frames
 
     def probabilities(self, x: np.ndarray) -> tuple[np.ndarray, dict]:
         """Mono float32 audio at SR -> (window centre times, {group: max class probability per window})."""
